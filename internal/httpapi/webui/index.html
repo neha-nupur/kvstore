@@ -1,0 +1,516 @@
+<!DOCTYPE html>
+<!--
+  Design notes (kept here rather than in a separate doc since this is the
+  only place this design lives):
+
+  Subject: a mission-control panel for a single Raft node inside a
+  distributed KV cluster. The signature element is the "cluster ring" —
+  nodes arranged around a circle, spokes to the leader, that pulses on
+  every heartbeat tick delivered over SSE. This is a literal rendering of
+  what Raft heartbeats actually are, not decoration.
+
+  Palette: deep navy/graphite (#0B1220), not pure black — teal for
+  healthy/leader state, amber for warning-severity insights, coral for
+  critical, soft indigo for AI/query affordances. Chosen specifically to
+  avoid the cream+serif+terracotta and near-black+single-neon defaults.
+
+  Type: a tight-tracked uppercase sans for labels/structure, and a
+  monospace face for every actual data value (latencies, keys, hashes,
+  timestamps) — the monospace is doing real work here, distinguishing
+  "system truth" from "human label," the way a real ops tool does.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>kvstore · control room</title>
+<style>
+  :root {
+    --bg: #0b1220;
+    --panel: #121a2b;
+    --panel-2: #0e1524;
+    --line: #22304a;
+    --text: #e6edf7;
+    --muted: #8593ad;
+    --teal: #4fd1c5;
+    --amber: #f5a623;
+    --coral: #f45b69;
+    --indigo: #8fa6f7;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font-family: var(--sans); font-size: 14px; line-height: 1.5;
+  }
+  a { color: var(--indigo); }
+  .label {
+    font-size: 11px; letter-spacing: .08em; text-transform: uppercase;
+    color: var(--muted); font-weight: 600;
+  }
+  .mono { font-family: var(--mono); }
+
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 16px 24px; border-bottom: 1px solid var(--line);
+    position: sticky; top: 0; background: rgba(11,18,32,.92); backdrop-filter: blur(6px);
+    z-index: 10;
+  }
+  header h1 { font-size: 15px; margin: 0; font-weight: 700; letter-spacing: .02em; }
+  header h1 span { color: var(--muted); font-weight: 400; }
+  .conn-badge {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 12px; color: var(--muted);
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); transition: background .2s; }
+  .dot.live { background: var(--teal); box-shadow: 0 0 8px var(--teal); }
+  .dot.down { background: var(--coral); }
+
+  main {
+    display: grid; gap: 16px; padding: 16px;
+    grid-template-columns: 320px 1fr 340px;
+    align-items: start;
+  }
+  @media (max-width: 1000px) { main { grid-template-columns: 1fr; } }
+
+  .panel {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+    padding: 16px;
+  }
+  .panel + .panel { margin-top: 16px; }
+  .panel h2 {
+    margin: 0 0 12px; font-size: 12px; letter-spacing: .08em; text-transform: uppercase;
+    color: var(--muted); font-weight: 700;
+  }
+
+  /* --- cluster ring, the signature element --- */
+  .ring-wrap { display: flex; justify-content: center; padding: 8px 0 16px; }
+  #ring circle.node { fill: var(--panel-2); stroke: var(--line); stroke-width: 2; transition: all .3s; }
+  #ring circle.node.leader { fill: var(--teal); stroke: var(--teal); }
+  #ring circle.node.unreachable { fill: var(--panel-2); stroke: var(--coral); stroke-dasharray: 3 3; }
+  #ring line.spoke { stroke: var(--line); stroke-width: 1; }
+  #ring line.spoke.active { stroke: var(--teal); stroke-width: 1.5; opacity: .8; }
+  #ring circle.pulse { fill: none; stroke: var(--teal); stroke-width: 2; opacity: 0; }
+  #ring circle.pulse.go { animation: pulse 1.1s ease-out; }
+  @keyframes pulse {
+    0%   { r: 20; opacity: .9; }
+    100% { r: 46; opacity: 0; }
+  }
+  #ring text { fill: var(--muted); font-family: var(--mono); font-size: 10px; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { text-align: left; padding: 6px 4px; border-bottom: 1px solid var(--line); }
+  th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
+  td.num { font-family: var(--mono); text-align: right; }
+
+  .stat-row { display: flex; justify-content: space-between; padding: 6px 0; border-bottom: 1px solid var(--line); font-size: 13px; }
+  .stat-row:last-child { border-bottom: none; }
+  .stat-row .v { font-family: var(--mono); color: var(--text); }
+
+  svg.spark { width: 100%; height: 64px; display: block; }
+  .chart-title { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 4px; }
+  .chart-title .val { font-family: var(--mono); font-size: 18px; }
+  .chart-title .val small { font-size: 11px; color: var(--muted); font-weight: 400; }
+
+  .feed { max-height: 420px; overflow-y: auto; }
+  .insight {
+    padding: 8px 0; border-bottom: 1px solid var(--line); font-size: 12.5px;
+  }
+  .insight:last-child { border-bottom: none; }
+  .insight .meta { display: flex; gap: 8px; align-items: center; margin-bottom: 3px; }
+  .sev { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+  .sev.info { background: var(--indigo); }
+  .sev.warning { background: var(--amber); }
+  .sev.critical { background: var(--coral); }
+  .insight .kind { color: var(--muted); font-family: var(--mono); font-size: 10.5px; text-transform: uppercase; }
+  .insight .msg { color: var(--text); }
+  .empty { color: var(--muted); font-size: 12.5px; padding: 8px 0; }
+
+  .query-box { display: flex; gap: 8px; margin-bottom: 10px; }
+  input[type=text] {
+    flex: 1; background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px;
+    color: var(--text); padding: 8px 10px; font-family: var(--sans); font-size: 13px;
+  }
+  input[type=text]:focus { outline: none; border-color: var(--indigo); }
+  button {
+    background: var(--indigo); color: #0b1220; border: none; border-radius: 6px;
+    padding: 8px 14px; font-weight: 700; font-size: 13px; cursor: pointer;
+  }
+  button:hover { filter: brightness(1.08); }
+  button.ghost { background: transparent; border: 1px solid var(--line); color: var(--text); }
+  .answer {
+    background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px;
+    padding: 10px 12px; font-size: 13px; margin-top: 6px;
+  }
+  .badge {
+    display: inline-block; font-size: 10px; text-transform: uppercase; letter-spacing: .05em;
+    padding: 2px 6px; border-radius: 4px; margin-left: 6px; font-family: var(--mono);
+  }
+  .badge.rules { background: #1c2a44; color: var(--indigo); }
+  .badge.llm { background: #2a1f3f; color: #c9a3ff; }
+
+  .kv-row { display: flex; gap: 6px; margin-bottom: 8px; }
+  .kv-row input { flex: 1; }
+  .kv-row input.key { flex: 0 0 40%; }
+  .keys-list { max-height: 220px; overflow-y: auto; font-family: var(--mono); font-size: 12px; }
+  .keys-list .row { display: flex; justify-content: space-between; gap: 8px; padding: 4px 0; border-bottom: 1px solid var(--line); }
+  .keys-list .k { color: var(--teal); }
+  .keys-list .v { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>kvstore <span>· control room</span></h1>
+  <span class="conn-badge"><span class="dot" id="connDot"></span><span id="connText">connecting…</span></span>
+</header>
+
+<main>
+  <!-- LEFT: identity + cluster ring + node table -->
+  <div>
+    <div class="panel">
+      <h2>This node</h2>
+      <div class="stat-row"><span>Node ID</span><span class="v" id="selfId">–</span></div>
+      <div class="stat-row"><span>Role</span><span class="v" id="selfRole">–</span></div>
+      <div class="stat-row"><span>Term</span><span class="v" id="selfTerm">–</span></div>
+      <div class="stat-row"><span>Leader</span><span class="v" id="selfLeader">–</span></div>
+      <div class="stat-row"><span>Keys</span><span class="v" id="selfKeys">–</span></div>
+      <div class="stat-row"><span>Uptime</span><span class="v" id="selfUptime">–</span></div>
+    </div>
+
+    <div class="panel">
+      <h2>Cluster ring</h2>
+      <div class="ring-wrap"><svg id="ring" viewBox="0 0 220 220" width="220" height="220"></svg></div>
+      <table id="scoreTable">
+        <thead><tr><th>Node</th><th>Fitness</th><th></th></tr></thead>
+        <tbody><tr><td colspan="3" class="empty">enable -ai and -peer-http for multi-node scoring</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- CENTER: live charts + key browser -->
+  <div>
+    <div class="panel">
+      <h2>Live throughput &amp; latency</h2>
+      <div class="chart-title"><span class="label">Op latency (ewma, ms)</span><span class="val" id="latVal">–</span></div>
+      <svg class="spark" id="latSpark"></svg>
+      <div class="chart-title" style="margin-top:14px"><span class="label">Ops / sec</span><span class="val" id="opsVal">–</span></div>
+      <svg class="spark" id="opsSpark"></svg>
+      <div class="chart-title" style="margin-top:14px"><span class="label">Error rate</span><span class="val" id="errVal">–</span></div>
+      <svg class="spark" id="errSpark"></svg>
+    </div>
+
+    <div class="panel">
+      <h2>Key browser <span class="label" style="text-transform:none;font-weight:400">— local node, not linearizable</span></h2>
+      <div class="kv-row">
+        <input type="text" id="prefixInput" placeholder="prefix filter…">
+        <button class="ghost" onclick="loadKeys()">Search</button>
+      </div>
+      <div class="kv-row">
+        <input type="text" class="key mono" id="putKey" placeholder="key">
+        <input type="text" id="putVal" placeholder="value">
+        <button onclick="doPut()">Put</button>
+      </div>
+      <div class="keys-list" id="keysList"><div class="empty">no keys loaded yet</div></div>
+    </div>
+  </div>
+
+  <!-- RIGHT: AI -->
+  <div>
+    <div class="panel">
+      <h2>Ask the cluster</h2>
+      <div class="query-box">
+        <input type="text" id="queryInput" placeholder='try "how many keys" or "status"'>
+        <button onclick="askQuery()">Ask</button>
+      </div>
+      <div id="answerBox"></div>
+    </div>
+
+    <div class="panel">
+      <h2>Insight feed</h2>
+      <div class="feed" id="feed"><div class="empty">no insights yet</div></div>
+    </div>
+
+    <div class="panel">
+      <h2>Leadership advisor</h2>
+      <div id="advisorBox" class="empty">no recommendation yet</div>
+    </div>
+  </div>
+</main>
+
+<script>
+const H = { latency: [], ops: [], err: [] };
+const MAXPTS = 60;
+let prevOpsTotal = null, prevOpsTime = null;
+let lastLeader = null;
+
+function push(arr, v) { arr.push(v); if (arr.length > MAXPTS) arr.shift(); }
+
+function drawSpark(svgId, arr, color) {
+  const svg = document.getElementById(svgId);
+  const w = svg.clientWidth || 300, h = 64;
+  svg.setAttribute('viewBox', `0 0 ${w} ${h}`);
+  if (arr.length < 2) { svg.innerHTML = ''; return; }
+  const max = Math.max(...arr, 0.001), min = Math.min(...arr, 0);
+  const range = (max - min) || 1;
+  const step = w / (MAXPTS - 1);
+  const offset = MAXPTS - arr.length;
+  const pts = arr.map((v, i) => {
+    const x = (offset + i) * step;
+    const y = h - 4 - ((v - min) / range) * (h - 8);
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  }).join(' ');
+  svg.innerHTML = `<polyline points="${pts}" fill="none" stroke="${color}" stroke-width="1.75" stroke-linejoin="round" stroke-linecap="round"/>`;
+}
+
+function fmtMs(v) { return (v ?? 0).toFixed(2) + ' ms'; }
+function fmtPct(v) { return ((v ?? 0) * 100).toFixed(2) + '%'; }
+function fmtUptime(s) {
+  s = Math.floor(s || 0);
+  const h = Math.floor(s/3600), m = Math.floor((s%3600)/60), sec = s%60;
+  return `${h}h ${m}m ${sec}s`;
+}
+
+function applyStatus(st) {
+  document.getElementById('selfId').textContent = st.node_id;
+  document.getElementById('selfRole').textContent = st.role;
+  document.getElementById('selfTerm').textContent = st.term;
+  document.getElementById('selfLeader').textContent = st.has_leader ? st.leader : '(none)';
+  document.getElementById('selfKeys').textContent = st.key_count;
+  document.getElementById('selfUptime').textContent = fmtUptime(st.uptime_seconds);
+}
+
+function applyMetrics(snap) {
+  const hist = (snap.histograms && snap.histograms['op_latency_ms']) || {};
+  push(H.latency, hist.ewma || 0);
+  document.getElementById('latVal').textContent = fmtMs(hist.ewma);
+  drawSpark('latSpark', H.latency, 'var(--teal)'.startsWith('var') ? getComputedStyle(document.documentElement).getPropertyValue('--teal') : '#4fd1c5');
+
+  const total = (snap.counters && snap.counters['ops_total']) || 0;
+  const now = Date.now();
+  let ops = 0;
+  if (prevOpsTotal !== null && prevOpsTime !== null) {
+    const dt = (now - prevOpsTime) / 1000;
+    if (dt > 0 && total >= prevOpsTotal) ops = (total - prevOpsTotal) / dt;
+  }
+  prevOpsTotal = total; prevOpsTime = now;
+  push(H.ops, ops);
+  document.getElementById('opsVal').textContent = ops.toFixed(1);
+  drawSpark('opsSpark', H.ops, getComputedStyle(document.documentElement).getPropertyValue('--indigo'));
+
+  const errs = (snap.counters && snap.counters['ops_errors_total']) || 0;
+  const errRate = total > 0 ? errs / total : 0;
+  push(H.err, errRate);
+  document.getElementById('errVal').textContent = fmtPct(errRate);
+  drawSpark('errSpark', H.err, getComputedStyle(document.documentElement).getPropertyValue('--coral'));
+}
+
+function severityClass(s) { return ['info','warning','critical'].includes(s) ? s : 'info'; }
+
+function applyInsights(list) {
+  const feed = document.getElementById('feed');
+  if (!list || list.length === 0) { feed.innerHTML = '<div class="empty">no insights yet</div>'; return; }
+  feed.innerHTML = list.map(i => `
+    <div class="insight">
+      <div class="meta">
+        <span class="sev ${severityClass(i.severity)}"></span>
+        <span class="kind">${i.kind}</span>
+        <span class="label" style="text-transform:none">${new Date(i.timestamp).toLocaleTimeString()}</span>
+      </div>
+      <div class="msg">${escapeHtml(i.message)}</div>
+    </div>`).join('');
+}
+
+// renderScoreTable keeps the "Cluster ring" fitness table in sync with
+// the recommendation data. Regression context: this table used to be dead
+// static HTML — its placeholder row ("enable -ai and -peer-http for
+// multi-node scoring") was never replaced even when applyRecommendation
+// had real per-node fitness, falsely implying a config problem. Values are
+// written via textContent (never interpolated into innerHTML) so node
+// labels cannot inject markup.
+function renderScoreTable(scores, leaderId) {
+  const tbody = document.querySelector('#scoreTable tbody');
+  if (!tbody) return;
+  tbody.innerHTML = '';
+  if (!scores || scores.length === 0) {
+    // No fitness data yet (AI disabled or first tick): keep the original
+    // placeholder row rather than an empty table.
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 3;
+    td.className = 'empty';
+    td.textContent = 'enable -ai and -peer-http for multi-node scoring';
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+    return;
+  }
+  const sorted = [...scores].sort((a, b) => b.score - a.score);
+  for (const s of sorted) {
+    const tr = document.createElement('tr');
+    const tdN = document.createElement('td');
+    tdN.textContent = `node ${s.node_id}${s.node_id === leaderId ? ' (leader)' : ''}`;
+    const tdS = document.createElement('td');
+    tdS.textContent = s.score.toFixed(2);
+    tr.appendChild(tdN);
+    tr.appendChild(tdS);
+    tr.appendChild(document.createElement('td'));
+    tbody.appendChild(tr);
+  }
+}
+
+function applyRecommendation(rec) {
+  const box = document.getElementById('advisorBox');
+  if (!rec || !rec.current_leader) { box.innerHTML = '<div class="empty">no recommendation yet</div>'; box.className='empty'; renderScoreTable([], null); return; }
+  box.className = '';
+  const scores = rec.scores || [];
+  const rows = scores.map(s => `
+    <div class="stat-row">
+      <span>node ${s.node_id}${s.node_id === rec.current_leader ? ' (leader)' : ''}</span>
+      <span class="v">${s.score.toFixed(2)}</span>
+    </div>`).join('');
+  box.innerHTML = rows + (rec.should_transfer
+    ? `<div class="answer" style="border-color: var(--amber); margin-top:8px;">Recommends transferring leadership to node ${rec.suggested_leader} (margin ${rec.margin.toFixed(2)})<br><button style="margin-top:8px" onclick="transferLeadership(${rec.suggested_leader})">Transfer to node ${rec.suggested_leader}</button></div>`
+    : `<div class="answer" style="margin-top:8px;">Node ${rec.current_leader} remains the best candidate.</div>`);
+
+  drawRing(scores, rec.current_leader);
+  renderScoreTable(scores, rec.current_leader);
+}
+
+function drawRing(scores, leaderId) {
+  const svg = document.getElementById('ring');
+  const cx = 110, cy = 110, r = 78;
+  const nodes = scores.length ? scores : [{node_id: leaderId || 0, score: 0}];
+  const n = nodes.length;
+  let html = '';
+  nodes.forEach((s, i) => {
+    const angle = (2*Math.PI*i/n) - Math.PI/2;
+    const x = cx + r*Math.cos(angle), y = cy + r*Math.sin(angle);
+    const isLeader = s.node_id === leaderId;
+    html += `<line class="spoke${isLeader?' active':''}" x1="${cx}" y1="${cy}" x2="${x.toFixed(1)}" y2="${y.toFixed(1)}"/>`;
+  });
+  nodes.forEach((s, i) => {
+    const angle = (2*Math.PI*i/n) - Math.PI/2;
+    const x = cx + r*Math.cos(angle), y = cy + r*Math.sin(angle);
+    const isLeader = s.node_id === leaderId;
+    const unreachable = s.score <= -1e8;
+    html += `<circle class="node${isLeader?' leader':''}${unreachable?' unreachable':''}" cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="20"/>`;
+    html += `<text x="${x.toFixed(1)}" y="${(y+4).toFixed(1)}" text-anchor="middle">${s.node_id}</text>`;
+    if (isLeader) {
+      html += `<circle class="pulse" id="pulse-${s.node_id}" cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="20"/>`;
+    }
+  });
+  svg.innerHTML = html;
+
+  if (leaderId !== lastLeader) {
+    lastLeader = leaderId;
+  }
+  const pulseEl = document.getElementById('pulse-' + leaderId);
+  if (pulseEl) {
+    pulseEl.classList.remove('go');
+    void pulseEl.offsetWidth; // restart animation
+    pulseEl.classList.add('go');
+  }
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+async function transferLeadership(target) {
+  const box = document.getElementById('advisorBox');
+  try {
+    const res = await fetch('/api/v1/ai/transfer', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({target})
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      box.insertAdjacentHTML('afterbegin', `<div class="answer" style="border-color: var(--coral)">transfer failed: ${escapeHtml(data.error || res.statusText)}</div>`);
+      return;
+    }
+    box.insertAdjacentHTML('afterbegin', `<div class="answer" style="border-color: var(--teal)">transferred leadership to node ${data.new_leader}</div>`);
+  } catch (e) {
+    box.insertAdjacentHTML('afterbegin', `<div class="answer" style="border-color: var(--coral)">request failed: ${escapeHtml(e.message)}</div>`);
+  }
+}
+
+async function askQuery() {
+  const input = document.getElementById('queryInput');
+  const text = input.value.trim();
+  if (!text) return;
+  const box = document.getElementById('answerBox');
+  box.innerHTML = '<div class="answer">thinking…</div>';
+  try {
+    const res = await fetch('/api/v1/ai/query', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({text})
+    });
+    const data = await res.json();
+    if (!res.ok) { box.innerHTML = `<div class="answer">error: ${escapeHtml(data.error || res.statusText)}</div>`; return; }
+    box.innerHTML = `<div class="answer">${escapeHtml(data.answer)}<span class="badge ${data.answered_by}">${data.answered_by}</span></div>`;
+  } catch (e) {
+    box.innerHTML = `<div class="answer">request failed: ${escapeHtml(e.message)}</div>`;
+  }
+}
+
+async function loadKeys() {
+  const prefix = document.getElementById('prefixInput').value;
+  const res = await fetch('/api/v1/keys?prefix=' + encodeURIComponent(prefix) + '&limit=100');
+  const data = await res.json();
+  const list = document.getElementById('keysList');
+  if (!data.keys || data.keys.length === 0) { list.innerHTML = '<div class="empty">no keys</div>'; return; }
+  list.innerHTML = data.keys.map(kv => `<div class="row"><span class="k">${escapeHtml(kv.key)}</span><span class="v">${escapeHtml(kv.value)}</span></div>`).join('');
+}
+
+async function doPut() {
+  const key = document.getElementById('putKey').value.trim();
+  const value = document.getElementById('putVal').value;
+  if (!key) return;
+  await fetch('/api/v1/kv/' + encodeURIComponent(key), {
+    method: 'PUT', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({value})
+  });
+  document.getElementById('putKey').value = '';
+  document.getElementById('putVal').value = '';
+  loadKeys();
+}
+
+document.getElementById('queryInput').addEventListener('keydown', e => { if (e.key === 'Enter') askQuery(); });
+
+async function initialLoad() {
+  try {
+    const st = await (await fetch('/api/v1/status')).json();
+    applyStatus(st);
+  } catch (e) {}
+  try {
+    const m = await (await fetch('/api/v1/metrics.json')).json();
+    applyMetrics(m);
+  } catch (e) {}
+  try {
+    const ins = await (await fetch('/api/v1/ai/insights?n=50')).json();
+    applyInsights(ins);
+  } catch (e) {}
+  try {
+    const rec = await (await fetch('/api/v1/ai/recommendation')).json();
+    applyRecommendation(rec);
+  } catch (e) {}
+  loadKeys();
+}
+
+function connectSSE() {
+  const dot = document.getElementById('connDot'), txt = document.getElementById('connText');
+  const es = new EventSource('/api/v1/events');
+  es.addEventListener('connected', () => { dot.className = 'dot live'; txt.textContent = 'live'; });
+  es.addEventListener('status', e => applyStatus(JSON.parse(e.data)));
+  es.addEventListener('metrics', e => applyMetrics(JSON.parse(e.data)));
+  es.addEventListener('insights', e => applyInsights(JSON.parse(e.data)));
+  es.addEventListener('recommendation', e => applyRecommendation(JSON.parse(e.data)));
+  es.onerror = () => { dot.className = 'dot down'; txt.textContent = 'reconnecting…'; };
+}
+
+initialLoad();
+connectSSE();
+</script>
+</body>
+</html>

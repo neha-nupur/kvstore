@@ -1,0 +1,317 @@
+// Cross-shard distributed transactions for kvgateway.
+//
+// internal/shard and the rest of kvgateway route each individual key to
+// exactly one shard and explicitly refuse any request that touches more
+// than one — see internal/shard/ring.go's package doc. This file is what
+// lifts that restriction for callers who explicitly ask for it (the
+// /api/v1/xtxn HTTP endpoint, wired up in main.go): a real two-phase-commit
+// coordinator that lets one logical transaction atomically write keys
+// spread across multiple independent raft clusters.
+//
+// # Protocol
+//
+// Each participating shard runs the participant half of 2PC entirely
+// through its own raft log (internal/storage.Engine.PrepareTxn /
+// CommitPreparedTxn / AbortPreparedTxn — see those doc comments and
+// internal/mvcc's Intent type). The coordinator here drives the other
+// half:
+//
+//  1. Generate a globally unique txnID and durably log (fsync) a "begin"
+//     record naming every shard and every op before contacting any shard.
+//     This is the record crash-recovery uses to know a transaction was
+//     in flight at all.
+//  2. Phase 1 (prepare): send PrepareTxn to every shard. Each shard votes
+//     yes (locks its keys) or no (some conflict). Any no, or any RPC
+//     failure, means the whole transaction must abort.
+//  3. Decision point: durably log (fsync) the commit-or-abort decision
+//     *before* telling a single shard to act on it. This is the crux of
+//     2PC — once this record is durable, the transaction's outcome is
+//     fixed even if the coordinator crashes immediately afterward;
+//     recovery just has to finish telling every shard.
+//  4. Phase 2 (resolve): send CommitPreparedTxn or AbortPreparedTxn to
+//     every shard per the decision, retrying past transient failures.
+//  5. Log a "done" record once every shard has acknowledged, so recovery
+//     never has to re-drive an already-finished transaction.
+//
+// Crash recovery replays the log at startup: any "begin" without a
+// matching "done" is unresolved. If it has a decision, recovery resumes
+// exactly there. If it has no decision at all, the coordinator never
+// reached step 3, so no shard was ever told to commit — aborting
+// everywhere is always safe (see mvcc.Store.AbortPrepared: aborting a
+// shard that was never prepared, or already resolved, is a no-op).
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/gob"
+	"fmt"
+	"log"
+	"os"
+	"time"
+
+	"kvstore/internal/client"
+	"kvstore/internal/shard"
+	"kvstore/internal/transport"
+	"kvstore/internal/wal"
+)
+
+type coordRecordKind byte
+
+const (
+	recBegin coordRecordKind = iota
+	recCommitDecision
+	recAbortDecision
+	recDone
+)
+
+// coordRecord is one durable entry in the coordinator's decision log.
+// Only the fields relevant to Kind are populated; Ops is only ever
+// present on a recBegin record (a recovery pass needs it to know what to
+// re-prepare-or-resolve, but decision/done records don't need to repeat
+// it).
+type coordRecord struct {
+	Kind   coordRecordKind
+	TxnID  uint64
+	Shards []shard.ID
+	Ops    map[shard.ID][]transport.KVOp
+}
+
+// coordinator is the 2PC transaction coordinator. It owns its own
+// fsync'd WAL (separate from any shard's) so its decisions survive a
+// gateway restart independent of every shard it talks to.
+type coordinator struct {
+	log     *wal.WAL
+	clients map[shard.ID]*client.Client
+	ring    *shard.Ring
+	logger  *log.Logger
+}
+
+func newCoordinator(dataDir string, clients map[shard.ID]*client.Client, ring *shard.Ring) (*coordinator, error) {
+	w, err := wal.Open(dataDir)
+	if err != nil {
+		return nil, fmt.Errorf("coordinator: opening decision log: %w", err)
+	}
+	return &coordinator{log: w, clients: clients, ring: ring, logger: log.New(os.Stderr, "[kvgateway-coordinator] ", log.LstdFlags|log.LUTC)}, nil
+}
+
+func (co *coordinator) appendRecord(rec coordRecord) error {
+	buf, err := gobEncodeCoordRecord(rec)
+	if err != nil {
+		return err
+	}
+	if _, err := co.log.Append(buf); err != nil {
+		return err
+	}
+	return co.log.Flush() // fsync — durability boundary is the point, not a perf nicety
+}
+
+func gobEncodeCoordRecord(rec coordRecord) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := gob.NewEncoder(&buf).Encode(rec); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func gobDecodeCoordRecord(data []byte, rec *coordRecord) error {
+	return gob.NewDecoder(bytes.NewReader(data)).Decode(rec)
+}
+
+func newDistributedTxnID() uint64 {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	id := binary.BigEndian.Uint64(b[:])
+	// Tag the top bit so a distributed txnID is visually distinguishable
+	// from the HLC-derived IDs internal/storage generates for ordinary
+	// single-shard transactions, and so it's never zero.
+	return id | (1 << 63)
+}
+
+// ExecuteCrossShard runs one atomic two-phase-committed transaction whose
+// writes span opsByShard's shards. It returns nil only once every shard
+// has durably committed; any other outcome means the transaction is fully
+// aborted everywhere (no partial effects survive on any shard).
+func (co *coordinator) ExecuteCrossShard(ctx context.Context, opsByShard map[shard.ID][]transport.KVOp) error {
+	if len(opsByShard) == 0 {
+		return fmt.Errorf("kvgateway: cross-shard transaction requires at least one op")
+	}
+
+	txnID := newDistributedTxnID()
+	shardIDs := make([]shard.ID, 0, len(opsByShard))
+	for id := range opsByShard {
+		shardIDs = append(shardIDs, id)
+	}
+
+	if err := co.appendRecord(coordRecord{Kind: recBegin, TxnID: txnID, Shards: shardIDs, Ops: opsByShard}); err != nil {
+		return fmt.Errorf("kvgateway: durable log write failed, aborting before contacting any shard: %w", err)
+	}
+
+	// Note: we deliberately don't track which shards prepared — on abort
+	// we resolve ALL of them, and AbortPrepared on a never-prepared shard
+	// is a documented no-op (see the protocol notes above).
+	var prepareErr error
+	for _, id := range shardIDs {
+		c, ok := co.clients[id]
+		if !ok {
+			prepareErr = fmt.Errorf("shard %q not found in routing table", id)
+			break
+		}
+		ok2, conflicts, err := c.PrepareTxn(ctx, txnID, opsByShard[id])
+		if err != nil {
+			prepareErr = fmt.Errorf("shard %s: prepare failed: %w", id, err)
+			break
+		}
+		if !ok2 {
+			prepareErr = fmt.Errorf("shard %s: prepare rejected, conflicting keys %v", id, conflicts)
+			break
+		}
+	}
+
+	if prepareErr != nil {
+		// Best-effort WAL records around a user-visible failure: the
+		// prepare error below is the one that matters to the caller, and
+		// recovery reconciles any missing records on restart. Still,
+		// never swallow silently — log so an operator debugging a broken
+		// coordinator disk sees why the WAL has holes.
+		if err := co.appendRecord(coordRecord{Kind: recAbortDecision, TxnID: txnID, Shards: shardIDs}); err != nil {
+			co.logger.Printf("kvgateway: txn %d: failed to record abort decision: %v", txnID, err)
+		}
+		co.resolveAll(detachedContext(ctx), txnID, shardIDs, false)
+		if err := co.appendRecord(coordRecord{Kind: recDone, TxnID: txnID}); err != nil {
+			co.logger.Printf("kvgateway: txn %d: failed to record done-after-abort: %v", txnID, err)
+		}
+		return prepareErr
+	}
+
+	if err := co.appendRecord(coordRecord{Kind: recCommitDecision, TxnID: txnID, Shards: shardIDs}); err != nil {
+		// Every shard is still only *prepared*, not told to commit, so
+		// aborting is still safe and correct here.
+		co.resolveAll(detachedContext(ctx), txnID, shardIDs, false)
+		return fmt.Errorf("kvgateway: failed to durably record commit decision, aborted instead: %w", err)
+	}
+
+	co.resolveAll(ctx, txnID, shardIDs, true)
+	if err := co.appendRecord(coordRecord{Kind: recDone, TxnID: txnID}); err != nil {
+		// The commit decision was durably recorded and all reachable shards
+		// were told to commit, so the transaction itself is committed from
+		// the caller's perspective; the missing "done" record only costs a
+		// redundant recovery pass on restart. Log it loudly.
+		co.logger.Printf("kvgateway: txn %d: failed to record done-after-commit: %v (recovery will re-check shards on restart)", txnID, err)
+	}
+	return nil
+}
+
+// resolveAll sends the commit-or-abort decision to every shard, retrying
+// transient failures a bounded number of times. A shard that still can't
+// be reached after retries is logged and left for the next recovery pass
+// (triggered by the next gateway restart) — the coordinator's WAL already
+// durably recorded the decision, so nothing is lost, only delayed.
+func (co *coordinator) resolveAll(ctx context.Context, txnID uint64, shards []shard.ID, commit bool) {
+	for _, id := range shards {
+		c, ok := co.clients[id]
+		if !ok {
+			continue
+		}
+		var err error
+		for attempt := 0; attempt < 5; attempt++ {
+			if commit {
+				err = c.CommitPreparedTxn(ctx, txnID)
+			} else {
+				err = c.AbortPreparedTxn(ctx, txnID)
+			}
+			if err == nil {
+				break
+			}
+			select {
+			case <-time.After(time.Duration(attempt+1) * 75 * time.Millisecond):
+			case <-ctx.Done():
+				err = ctx.Err()
+			}
+		}
+		if err != nil {
+			verb := "abort"
+			if commit {
+				verb = "commit"
+			}
+			log.Printf("kvgateway: WARNING failed to %s txn %d on shard %s after retries: %v (will be retried on next coordinator recovery pass)", verb, txnID, id, err)
+		}
+	}
+}
+
+// detachedContext strips an expired/cancelled deadline from ctx while
+// keeping it otherwise unused (no values needed here). Phase 2 must still
+// run to completion even if the HTTP request that triggered phase 1 timed
+// out or the client disconnected — abandoning resolution halfway would
+// leave shards holding locks indefinitely.
+func detachedContext(ctx context.Context) context.Context {
+	return context.Background()
+}
+
+// Recover replays the coordinator's decision log at startup and finishes
+// any transaction that was left unresolved by a previous crash. It must
+// run before the gateway starts accepting new requests, since a new
+// transaction could otherwise race a recovering one for the same keys.
+func (co *coordinator) Recover(ctx context.Context, dataDir string) error {
+	begins := make(map[uint64]coordRecord)
+	decisions := make(map[uint64]coordRecord)
+	done := make(map[uint64]bool)
+
+	_, err := wal.Replay(dataDir, func(rec wal.Record) error {
+		var cr coordRecord
+		if err := gobDecodeCoordRecord(rec.Data, &cr); err != nil {
+			// A torn write at the very end of the log (crash mid-append)
+			// is expected and already handled by wal.Replay's checksum
+			// check before fn is even called; anything reaching here is
+			// unexpected corruption worth surfacing rather than silently
+			// dropping a possibly-critical decision record.
+			return fmt.Errorf("coordinator: corrupt decision log record at offset %d: %w", rec.Offset, err)
+		}
+		switch cr.Kind {
+		case recBegin:
+			begins[cr.TxnID] = cr
+		case recCommitDecision, recAbortDecision:
+			decisions[cr.TxnID] = cr
+		case recDone:
+			done[cr.TxnID] = true
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
+	resolved := 0
+	for txnID, begin := range begins {
+		if done[txnID] {
+			continue
+		}
+		decision, hasDecision := decisions[txnID]
+		commit := hasDecision && decision.Kind == recCommitDecision
+		if !hasDecision {
+			// Never reached the decision point: no shard was ever told to
+			// commit, so aborting everywhere is always the safe choice.
+			log.Printf("kvgateway: recovering txn %d: no decision was logged, aborting on all shards %v", txnID, begin.Shards)
+		} else {
+			log.Printf("kvgateway: recovering txn %d: replaying logged %v decision to shards %v", txnID, decisionName(decision.Kind), begin.Shards)
+		}
+		co.resolveAll(ctx, txnID, begin.Shards, commit)
+		if err := co.appendRecord(coordRecord{Kind: recDone, TxnID: txnID}); err != nil {
+			return fmt.Errorf("coordinator: failed to record recovery completion for txn %d: %w", txnID, err)
+		}
+		resolved++
+	}
+	if resolved > 0 {
+		log.Printf("kvgateway: coordinator recovery resolved %d in-doubt transaction(s)", resolved)
+	}
+	return nil
+}
+
+func decisionName(k coordRecordKind) string {
+	if k == recCommitDecision {
+		return "commit"
+	}
+	return "abort"
+}

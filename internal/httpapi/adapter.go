@@ -1,0 +1,218 @@
+package httpapi
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+
+	"kvstore/internal/ai"
+	"kvstore/internal/metrics"
+)
+
+// adapter is the one place internal/httpapi bridges the raft/storage/
+// client/metrics world to the ai package's narrow, dependency-free
+// interfaces (ai.Executor, ai.StatsProvider). Keeping this translation in
+// one small file makes it easy to audit exactly what the AI layer can see
+// and do to the cluster.
+type adapter struct {
+	cfg Config
+}
+
+func newAdapter(cfg Config) *adapter {
+	return &adapter{cfg: cfg}
+}
+
+// ---- ai.Executor -----------------------------------------------------
+//
+// Every method here is either a local, informational read of this node's
+// own raft/storage state (safe regardless of leadership — it's exactly
+// what /api/v1/status reports) or goes through the same leader-seeking
+// internal/client.Client the KV REST handlers use, so the NL query engine
+// never has a different consistency story than the REST API.
+
+func (a *adapter) Get(ctx context.Context, key string) (string, bool, error) {
+	val, found, err := a.cfg.KV.Get(ctx, key)
+	return string(val), found, err
+}
+
+func (a *adapter) Put(ctx context.Context, key, value string) error {
+	return a.cfg.KV.Put(ctx, key, []byte(value))
+}
+
+func (a *adapter) Delete(ctx context.Context, key string) error {
+	return a.cfg.KV.Delete(ctx, key)
+}
+
+func (a *adapter) KeyCount(ctx context.Context) (int, error) {
+	return a.cfg.Engine.Store().KeyCount(), nil
+}
+
+func (a *adapter) StatusText(ctx context.Context) (string, error) {
+	st := a.cfg.Node.StatusSnapshot()
+	return fmt.Sprintf(
+		"id=%d role=%s term=%d leader=%d hasLeader=%v commit=%d applied=%d lastLog=%d snapshot=%d config=%s",
+		st.ID, st.Role, st.Term, st.Leader, st.HasLeader,
+		st.CommitIndex, st.LastApplied, st.LastLogIdx, st.SnapshotIdx, st.Config.String(),
+	), nil
+}
+
+func (a *adapter) LeaderID(ctx context.Context) (uint64, bool, error) {
+	st := a.cfg.Node.StatusSnapshot()
+	return uint64(st.Leader), st.HasLeader, nil
+}
+
+func (a *adapter) RecentAnomalies(ctx context.Context) []ai.Insight {
+	if a.cfg.AI == nil {
+		return nil
+	}
+	all := a.cfg.AI.RecentInsights(50)
+	out := make([]ai.Insight, 0, len(all))
+	for _, ins := range all {
+		if ins.Kind == "anomaly" {
+			out = append(out, ins)
+		}
+	}
+	return out
+}
+
+func (a *adapter) CurrentRecommendation(ctx context.Context) ai.Recommendation {
+	if a.cfg.AI == nil {
+		return ai.Recommendation{}
+	}
+	return a.cfg.AI.CurrentRecommendation()
+}
+
+func (a *adapter) Forecast(ctx context.Context, series string, horizonTicks int) (ai.Forecast, bool) {
+	if a.cfg.AI == nil {
+		return ai.Forecast{}, false
+	}
+	return a.cfg.AI.Forecast(series, horizonTicks)
+}
+
+// ---- ai.StatsProvider --------------------------------------------------
+
+func (a *adapter) MetricsSnapshot() metrics.Snapshot {
+	return a.cfg.Metrics.Snapshot()
+}
+
+func (a *adapter) VersionCount() int {
+	return a.cfg.Engine.Store().VersionCount()
+}
+
+// nodeStatusJSON is the wire format for GET /api/v1/status. It doubles as
+// the payload peers.go fetches from every configured peer, so a node's own
+// self-reported health (computed from ITS OWN metrics registry — never
+// estimated by whoever is asking) is what feeds the leadership advisor,
+// exactly as designed in PLAN.md §6.1.
+type nodeStatusJSON struct {
+	NodeID       uint64  `json:"node_id"`
+	Role         string  `json:"role"`
+	Term         uint64  `json:"term"`
+	Leader       uint64  `json:"leader"`
+	HasLeader    bool    `json:"has_leader"`
+	CommitIndex  uint64  `json:"commit_index"`
+	LastApplied  uint64  `json:"last_applied"`
+	LastLogIdx   uint64  `json:"last_log_index"`
+	SnapshotIdx  uint64  `json:"snapshot_index"`
+	Config       string  `json:"config"`
+	VersionCount int     `json:"version_count"`
+	KeyCount     int     `json:"key_count"`
+	Uptime       float64 `json:"uptime_seconds"`
+
+	// Self-reported health, read directly off this node's own metrics
+	// registry — this is the data peers.go trusts when it polls us.
+	LatencyEWMAms float64 `json:"latency_ewma_ms"`
+	ErrorRate     float64 `json:"error_rate"`
+	QueueDepth    float64 `json:"queue_depth"`
+	LogLag        uint64  `json:"log_lag"`
+}
+
+func (a *adapter) localStatusJSON() nodeStatusJSON {
+	st := a.cfg.Node.StatusSnapshot()
+	snap := a.cfg.Metrics.Snapshot()
+
+	hist := snap.Histograms["op_latency_ms"]
+	total := snap.Counters["ops_total"]
+	errs := snap.Counters["ops_errors_total"]
+	var errRate float64
+	if total > 0 {
+		errRate = float64(errs) / float64(total)
+	}
+
+	return nodeStatusJSON{
+		NodeID: uint64(st.ID), Role: st.Role.String(), Term: st.Term,
+		Leader: uint64(st.Leader), HasLeader: st.HasLeader,
+		CommitIndex: st.CommitIndex, LastApplied: st.LastApplied,
+		LastLogIdx: st.LastLogIdx, SnapshotIdx: st.SnapshotIdx,
+		Config:       st.Config.String(),
+		VersionCount: a.cfg.Engine.Store().VersionCount(),
+		KeyCount:     a.cfg.Engine.Store().KeyCount(),
+		Uptime:       snap.UptimeSec,
+
+		LatencyEWMAms: hist.EWMA,
+		ErrorRate:     errRate,
+		QueueDepth:    snap.Gauges["inflight_ops"],
+		LogLag:        st.LastLogIdx - st.CommitIndex,
+	}
+}
+
+// NodeObservations implements ai.StatsProvider. It always includes this
+// node's own (accurate, locally-measured) observation, plus one per
+// configured peer HTTP address, fetched live over HTTP with a short
+// timeout. A peer that doesn't respond in time is reported IsReachable:
+// false, which the advisor's scoring already treats as "never a leadership
+// candidate" (see internal/ai/advisor.go). If Config.PeerHTTP is empty,
+// this degenerates to "just myself" — a safe, correct, documented behavior
+// (PLAN.md §6.1), not a bug.
+func (a *adapter) NodeObservations() []ai.NodeObservation {
+	self := a.localStatusJSON()
+	out := []ai.NodeObservation{{
+		NodeID: self.NodeID, IsLeader: self.HasLeader && self.Leader == self.NodeID,
+		IsReachable: true, Term: self.Term, LogLag: self.LogLag,
+		LatencyEWMA: self.LatencyEWMAms, ErrorRate: self.ErrorRate, QueueDepth: self.QueueDepth,
+	}}
+
+	for id, addr := range a.cfg.PeerHTTP {
+		if id == a.cfg.SelfID {
+			continue
+		}
+		obs := ai.NodeObservation{NodeID: id}
+		peer, err := fetchPeerStatus(a.cfg.HTTPClient, addr)
+		if err != nil {
+			obs.IsReachable = false
+		} else {
+			obs.IsReachable = true
+			obs.IsLeader = peer.HasLeader && peer.Leader == id
+			obs.Term = peer.Term
+			obs.LogLag = peer.LogLag
+			obs.LatencyEWMA = peer.LatencyEWMAms
+			obs.ErrorRate = peer.ErrorRate
+			obs.QueueDepth = peer.QueueDepth
+		}
+		out = append(out, obs)
+	}
+	return out
+}
+
+func fetchPeerStatus(hc *http.Client, addr string) (*nodeStatusJSON, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), hc.Timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/api/v1/status", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("httpapi: peer %s returned status %d", addr, resp.StatusCode)
+	}
+	var out nodeStatusJSON
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}

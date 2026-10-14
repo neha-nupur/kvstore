@@ -1,0 +1,110 @@
+# A real, runnable online cluster: two independent 3-node Raft shards
+# (shard-a, shard-b) fronted by kvgateway, with cross-shard two-phase-commit
+# transactions enabled end to end.
+#
+#   docker compose up --build
+#
+#   # single-shard reads/writes, routed automatically by key:
+#   curl -X PUT   http://localhost:8090/api/v1/kv/hello -d '{"value":"world"}'
+#   curl          http://localhost:8090/api/v1/kv/hello
+#
+#   # atomic multi-shard write (see README's "Cross-shard transactions"):
+#   curl -X POST http://localhost:8090/api/v1/xtxn -d \
+#     '{"ops":[{"kind":"put","key":"a1","value":"x"},{"kind":"put","key":"b1","value":"y"}]}'
+#
+#   # dashboards (raft ring, live metrics, AI insights, NL query box):
+#   open http://localhost:18081/dashboard   # shard-a, node 1
+#   open http://localhost:18084/dashboard   # shard-b, node 1
+#
+# No healthchecks or startup ordering are needed for correctness: raft
+# nodes simply keep retrying peer dials until every peer in -peers is
+# reachable and an election can complete, and kvgateway's client dials a
+# shard lazily on first request — so it doesn't matter which container
+# Docker happens to start first. depends_on below only affects log/startup
+# ordering for readability, not correctness.
+#
+# Set ANTHROPIC_API_KEY in your shell (or a .env file next to this one) to
+# enable the AI natural-language query box's LLM fallback; every node works
+# fully without it (the AI subsystem's rule-based analysis, anomaly
+# detection, and auto-tuner all run with zero external dependencies).
+#
+# Note on the YAML below: each -peers/-peer-http flag is defined once as a
+# whole-value anchor (x-...) and referenced with a bare *alias as its own
+# list item in each service's array-form `command:`. YAML aliases can only
+# substitute a *whole* node, not part of a string — e.g. `-peers=*anchor`
+# inside a folded scalar would NOT interpolate, it would be sent to the
+# binary as the literal characters "*shard-a-peers"; the array form below
+# is what actually works.
+
+x-shard-a-peers: &shard-a-peers "-peers=1=shard-a-1:9000,2=shard-a-2:9000,3=shard-a-3:9000"
+x-shard-a-peer-http: &shard-a-peer-http "-peer-http=1=shard-a-1:8080,2=shard-a-2:8080,3=shard-a-3:8080"
+x-shard-b-peers: &shard-b-peers "-peers=1=shard-b-1:9000,2=shard-b-2:9000,3=shard-b-3:9000"
+x-shard-b-peer-http: &shard-b-peer-http "-peer-http=1=shard-b-1:8080,2=shard-b-2:8080,3=shard-b-3:8080"
+
+x-kvnode-env: &kvnode-env
+  ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+
+x-kvnode-common: &kvnode-common
+  build: .
+  environment: *kvnode-env
+
+services:
+  shard-a-1:
+    <<: *kvnode-common
+    command: [-id=1, -listen=0.0.0.0:9000, -data=/data, *shard-a-peers, *shard-a-peer-http, -http-listen=0.0.0.0:8080]
+    volumes: [shard-a-1-data:/data]
+    ports: ["18081:8080"]
+
+  shard-a-2:
+    <<: *kvnode-common
+    command: [-id=2, -listen=0.0.0.0:9000, -data=/data, *shard-a-peers, *shard-a-peer-http, -http-listen=0.0.0.0:8080]
+    volumes: [shard-a-2-data:/data]
+    ports: ["18082:8080"]
+    depends_on: [shard-a-1]
+
+  shard-a-3:
+    <<: *kvnode-common
+    command: [-id=3, -listen=0.0.0.0:9000, -data=/data, *shard-a-peers, *shard-a-peer-http, -http-listen=0.0.0.0:8080]
+    volumes: [shard-a-3-data:/data]
+    ports: ["18083:8080"]
+    depends_on: [shard-a-1]
+
+  shard-b-1:
+    <<: *kvnode-common
+    command: [-id=1, -listen=0.0.0.0:9000, -data=/data, *shard-b-peers, *shard-b-peer-http, -http-listen=0.0.0.0:8080]
+    volumes: [shard-b-1-data:/data]
+    ports: ["18084:8080"]
+
+  shard-b-2:
+    <<: *kvnode-common
+    command: [-id=2, -listen=0.0.0.0:9000, -data=/data, *shard-b-peers, *shard-b-peer-http, -http-listen=0.0.0.0:8080]
+    volumes: [shard-b-2-data:/data]
+    ports: ["18085:8080"]
+    depends_on: [shard-b-1]
+
+  shard-b-3:
+    <<: *kvnode-common
+    command: [-id=3, -listen=0.0.0.0:9000, -data=/data, *shard-b-peers, *shard-b-peer-http, -http-listen=0.0.0.0:8080]
+    volumes: [shard-b-3-data:/data]
+    ports: ["18086:8080"]
+    depends_on: [shard-b-1]
+
+  gateway:
+    build: .
+    entrypoint: ["/usr/local/bin/kvgateway"]
+    command:
+      - -http-listen=0.0.0.0:8090
+      - -data-dir=/data
+      - -shards=shard-a=shard-a-1:9000|shard-a-2:9000|shard-a-3:9000,shard-b=shard-b-1:9000|shard-b-2:9000|shard-b-3:9000
+    volumes: [gateway-data:/data]
+    ports: ["8090:8090"]
+    depends_on: [shard-a-1, shard-a-2, shard-a-3, shard-b-1, shard-b-2, shard-b-3]
+
+volumes:
+  shard-a-1-data:
+  shard-a-2-data:
+  shard-a-3-data:
+  shard-b-1-data:
+  shard-b-2-data:
+  shard-b-3-data:
+  gateway-data:

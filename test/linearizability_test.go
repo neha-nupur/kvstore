@@ -206,13 +206,22 @@ func TestLinearizableKVOpsUnderPartitionChurn(t *testing.T) {
 					out = kvEvent{Op: "get", Key: key, Value: string(val), Found: found}
 				}
 
+				call := start.UnixNano()
+				ret := time.Now().UnixNano()
+				// Porcupine v0.1.0 sorts call/return entries with unstable sort.Sort
+				// on time only; on Windows, coarse wall-clock ticks can yield Call == Return
+				// for fast reads, allowing returnEntry to sort before callEntry.
+				if ret <= call {
+					ret = call + 1
+				}
+
 				mu.Lock()
 				history = append(history, porcupine.Operation{
 					ClientId: cid,
 					Input:    in,
-					Call:     start.UnixNano(),
+					Call:     call,
 					Output:   out,
-					Return:   time.Now().UnixNano(),
+					Return:   ret,
 				})
 				totalOK++
 				mu.Unlock()

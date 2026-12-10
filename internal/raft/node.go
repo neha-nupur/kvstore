@@ -35,9 +35,13 @@ var (
 	ErrStopped          = errors.New("raft: node stopped")
 	ErrProposalTimeout  = errors.New("raft: proposal timed out")
 	ErrProposalDropped  = errors.New("raft: proposal dropped due to leadership change")
-	ErrJointInProgress  = errors.New("raft: a joint consensus change is already in progress")
-	ErrNotVoter         = errors.New("raft: node is not part of the current configuration")
-	ErrSnapshotTooLarge = errors.New("raft: snapshot exceeds configured maximum size")
+	ErrJointInProgress    = errors.New("raft: a joint consensus change is already in progress")
+	ErrNotVoter           = errors.New("raft: node is not part of the current configuration")
+	ErrNotLearner         = errors.New("raft: node is not a learner in the current configuration")
+	ErrAlreadyMember      = errors.New("raft: node is already a member of the current configuration")
+	ErrLearnerNotCaughtUp = errors.New("raft: learner has not caught up to leader commit index")
+	ErrInvalidConfig      = errors.New("raft: invalid cluster configuration")
+	ErrSnapshotTooLarge   = errors.New("raft: snapshot exceeds configured maximum size")
 )
 
 type Options struct {
@@ -110,8 +114,10 @@ type Node struct {
 	// standard Raft new-leader read-safety rule. Zero means "not yet a
 	// leader in this term" / not meaningful.
 	firstIndexOfTerm uint64
+	finalizeTerm     uint64
 
-	config Configuration
+	baseConfig Configuration
+	config     Configuration
 
 	nextIndex  map[NodeID]uint64
 	matchIndex map[NodeID]uint64
@@ -189,22 +195,40 @@ func NewNode(opts Options, storage *Storage, fsm StateMachine, transport Transpo
 		if err := fsm.Restore(snap.Data); err != nil {
 			return nil, err
 		}
-		n.config = snap.Meta.Configuration
-	} else if c, ok := storage.LoadConfiguration(); ok {
-		n.config = c
+		n.baseConfig = snap.Meta.Configuration.Clone()
+		n.config = n.baseConfig.Clone()
 	} else {
-		n.config = initialConfig
+		n.baseConfig = initialConfig.Clone()
+		if c, ok := storage.LoadConfiguration(); ok {
+			n.config = c.Clone()
+		} else {
+			n.config = initialConfig.Clone()
+		}
 	}
 
 	loaded, err := storage.LoadAllEntries()
 	if err != nil {
 		return nil, err
 	}
+	hasConfChanges := false
 	for _, e := range loaded {
 		if e.Index <= n.snapshotIdx {
 			continue
 		}
+		// If a follower truncated conflicting uncommitted entries in memory and
+		// appended replacements to the WAL without rewriting prior records,
+		// replay sees an earlier index again. Truncate the stale tail so the
+		// in-memory log maintains contiguous index == snapshotIdx + 1 + pos.
+		if e.Index <= n.lastIndexLocked() {
+			n.truncateFromLocked(e.Index)
+		}
+		if e.Type == EntryConfChange {
+			hasConfChanges = true
+		}
 		n.entries = append(n.entries, e)
+	}
+	if hasConfChanges {
+		n.rebuildConfigFromLogLocked()
 	}
 
 	n.resetElectionDeadlineLocked()

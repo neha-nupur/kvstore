@@ -245,18 +245,36 @@ func (n *Node) HandleAppendEntries(args *AppendEntriesArgs) *AppendEntriesReply 
 	}
 
 	newEntries := args.Entries
+	truncatedConf := false
 	for i, e := range newEntries {
 		existingTerm, ok := n.termAtLocked(e.Index)
 		if ok && existingTerm == e.Term {
 			continue
 		}
 		if ok {
+			for _, te := range n.sliceFromLocked(e.Index) {
+				if te.Type == EntryConfChange {
+					truncatedConf = true
+					break
+				}
+			}
 			n.truncateFromLocked(e.Index)
 		}
 		toAppend := newEntries[i:]
 		n.entries = append(n.entries, toAppend...)
-		if err := n.storage.AppendEntries(toAppend); err != nil {
-			n.recordWALFailureLocked("AppendEntries(follower)", err)
+		if ok {
+			// Rewrite the WAL so truncated conflicting entries are removed
+			// from disk as well as memory.
+			if err := n.storage.CompactLogUpTo(n.snapshotIdx, n.entries); err != nil {
+				n.recordWALFailureLocked("CompactLogUpTo(conflict)", err)
+			}
+		} else {
+			if err := n.storage.AppendEntries(toAppend); err != nil {
+				n.recordWALFailureLocked("AppendEntries(follower)", err)
+			}
+		}
+		if truncatedConf {
+			n.rebuildConfigFromLogLocked()
 		}
 		for _, ce := range toAppend {
 			if ce.Type == EntryConfChange {
@@ -317,7 +335,8 @@ func (n *Node) HandleInstallSnapshot(args *InstallSnapshotArgs) *InstallSnapshot
 	n.snapshotTerm = args.LastIncludedTerm
 	n.commitIndex = args.LastIncludedIndex
 	n.lastApplied = args.LastIncludedIndex
-	n.config = args.Configuration
+	n.baseConfig = args.Configuration.Clone()
+	n.config = n.baseConfig.Clone()
 
 	snap := Snapshot{
 		Meta: SnapshotMeta{

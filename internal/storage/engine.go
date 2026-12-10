@@ -93,9 +93,13 @@ func (e *Engine) Apply(entry raft.LogEntry) ([]byte, error) {
 	case opCommit:
 		req := re.Commit
 		if ts, ok := e.store.AlreadyApplied(req.TxnID); ok {
+			e.advanceClock(ts)
 			return gobEncode(mvcc.CommitOutcome{Committed: true, AppliedCommit: ts})
 		}
 		outcome := e.store.ApplyCommit(req)
+		if outcome.Committed {
+			e.advanceClock(outcome.AppliedCommit)
+		}
 		return gobEncode(outcome)
 
 	case opPrepare:
@@ -106,6 +110,9 @@ func (e *Engine) Apply(entry raft.LogEntry) ([]byte, error) {
 		outcome, found := e.store.CommitPrepared(re.ResolveTxnID, re.ResolveCommitTs)
 		if !found {
 			return gobEncode(mvcc.CommitOutcome{Committed: false})
+		}
+		if outcome.Committed {
+			e.advanceClock(outcome.AppliedCommit)
 		}
 		return gobEncode(outcome)
 
@@ -118,12 +125,22 @@ func (e *Engine) Apply(entry raft.LogEntry) ([]byte, error) {
 	}
 }
 
+func (e *Engine) advanceClock(ts hlc.Timestamp) {
+	if e.clock != nil && !ts.Equal(hlc.Zero) {
+		_, _ = e.clock.Update(ts)
+	}
+}
+
 func (e *Engine) Snapshot() ([]byte, error) {
 	return e.store.Snapshot()
 }
 
 func (e *Engine) Restore(data []byte) error {
-	return e.store.Restore(data)
+	if err := e.store.Restore(data); err != nil {
+		return err
+	}
+	e.advanceClock(e.store.MaxCommittedTs())
+	return nil
 }
 
 func (e *Engine) StartBackgroundGC(interval time.Duration) {

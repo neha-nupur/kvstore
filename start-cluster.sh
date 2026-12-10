@@ -44,4 +44,4 @@ echo "logs:       /tmp/kvnode1.log /tmp/kvnode2.log /tmp/kvnode3.log"
 echo "stop with:  pkill -f './kvnode '"
 echo
 echo "optional gateway (single endpoint routing to all 3 nodes, cross-shard txns on):"
-echo "  ./kvgateway -http-listen 127.0.0.1:8090 -data ./gatewaydata -shards 'main=127.0.0.1:8081|127.0.0.1:8082|127.0.0.1:8083'"
+echo "  ./kvgateway -http-listen 127.0.0.1:8090 -data-dir ./gatewaydata -shards 'main=127.0.0.1:9001|127.0.0.1:9002|127.0.0.1:9003'"

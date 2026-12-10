@@ -33,7 +33,7 @@ func (n *Node) TakeSnapshot() error {
 		n.mu.Unlock()
 		return nil
 	}
-	config := n.config
+	config := n.configAtLocked(applyIndex)
 	n.mu.Unlock()
 
 	data, err := n.fsm.Snapshot()
@@ -61,6 +61,8 @@ func (n *Node) TakeSnapshot() error {
 	n.entries = remCopy
 	n.snapshotIdx = applyIndex
 	n.snapshotTerm = term
+	n.baseConfig = n.configAtFromBaseLocked(applyIndex, n.baseConfig)
+	// Note: config captured at applyIndex before Unlock is what SnapshotMeta stores.
 
 	if err := n.storage.SaveSnapshot(snap); err != nil {
 		return err

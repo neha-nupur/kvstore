@@ -275,7 +275,12 @@ func (g *gatewayBackend) handleXTxn(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Ops []txnOpJSON `json:"ops"`
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxTxnBodyBytes)
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		if isMaxBytesError(err) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "request body exceeds cap")
+			return
+		}
 		writeJSONError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
 		return
 	}
@@ -283,10 +288,26 @@ func (g *gatewayBackend) handleXTxn(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "xtxn requires at least one op")
 		return
 	}
+	if len(body.Ops) > maxTxnOps {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("xtxn has %d ops, cap is %d", len(body.Ops), maxTxnOps))
+		return
+	}
 	ops := make([]transport.KVOp, 0, len(body.Ops))
 	for _, op := range body.Ops {
+		if op.Key == "" {
+			writeJSONError(w, http.StatusBadRequest, "xtxn op requires a non-empty key")
+			return
+		}
+		if len(op.Key) > maxKeyBytes {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("xtxn op key is %d bytes, cap is %d", len(op.Key), maxKeyBytes))
+			return
+		}
 		switch op.Kind {
 		case "put":
+			if len(op.Value) > maxValueBytes {
+				writeJSONError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("xtxn op value is %d bytes, cap is %d", len(op.Value), maxValueBytes))
+				return
+			}
 			ops = append(ops, transport.KVOp{Kind: transport.OpPut, Key: op.Key, Value: []byte(op.Value)})
 		case "delete":
 			ops = append(ops, transport.KVOp{Kind: transport.OpDelete, Key: op.Key})
@@ -344,11 +365,14 @@ func main() {
 	backend := newGatewayBackend(m)
 	log.Printf("kvgateway: routing %d shards: %v", len(m.IDs()), m.IDs())
 
+	var coord *coordinator
 	if strings.TrimSpace(*dataDir) != "" {
-		coord, err := newCoordinator(*dataDir, backend.clients, backend.ring)
+		var err error
+		coord, err = newCoordinator(*dataDir, backend.clients, backend.ring)
 		if err != nil {
 			log.Fatalf("kvgateway: opening coordinator: %v", err)
 		}
+		defer func() { _ = coord.Close() }()
 		recoverCtx, recoverCancel := context.WithTimeout(context.Background(), 60*time.Second)
 		if err := coord.Recover(recoverCtx, *dataDir); err != nil {
 			recoverCancel()

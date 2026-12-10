@@ -76,7 +76,8 @@ func bootTestCluster(t *testing.T, withAI bool) *testCluster {
 	httpSrv := NewServer(Config{
 		Listen: "127.0.0.1:0",
 		Node:   node, Engine: engine, KV: kv, Metrics: reg, AI: aiEng,
-		SelfID: 1,
+		SelfID:      1,
+		AdminSecret: "test-admin-secret",
 	})
 	if err := httpSrv.Start(); err != nil {
 		t.Fatalf("http server start: %v", err)
@@ -123,6 +124,29 @@ func (tc *testCluster) get(t *testing.T, path string) (*http.Response, []byte) {
 	resp, err := http.Get(tc.base + path)
 	if err != nil {
 		t.Fatalf("GET %s: %v", path, err)
+	}
+	defer resp.Body.Close()
+	buf := new(bytes.Buffer)
+	buf.ReadFrom(resp.Body)
+	return resp, buf.Bytes()
+}
+
+func (tc *testCluster) doSigned(t *testing.T, method, path, body string) (*http.Response, []byte) {
+	t.Helper()
+	req, err := http.NewRequest(method, tc.base+path, strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	nonce := fmt.Sprintf("test-%d", time.Now().UnixNano())
+	if err := SignAdminRequest(req, "test-admin-secret", []byte(body), time.Now(), nonce); err != nil {
+		t.Fatalf("SignAdminRequest: %v", err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, path, err)
 	}
 	defer resp.Body.Close()
 	buf := new(bytes.Buffer)
@@ -455,7 +479,7 @@ func TestHTTPLeadershipTransferWithExplicitTarget(t *testing.T) {
 	tc := bootTestCluster(t, true)
 	defer tc.shutdown()
 
-	resp, body := tc.do(t, http.MethodPost, "/api/v1/ai/transfer", `{"target":1}`)
+	resp, body := tc.doSigned(t, http.MethodPost, "/api/v1/ai/transfer", `{"target":1}`)
 	if resp.StatusCode != http.StatusConflict {
 		t.Fatalf("status=%d body=%s, want 409 (self-transfer rejected)", resp.StatusCode, body)
 	}
@@ -465,7 +489,7 @@ func TestHTTPLeadershipTransferNoTargetNoRecommendationIs400(t *testing.T) {
 	tc := bootTestCluster(t, true)
 	defer tc.shutdown()
 
-	resp, body := tc.do(t, http.MethodPost, "/api/v1/ai/transfer", `{}`)
+	resp, body := tc.doSigned(t, http.MethodPost, "/api/v1/ai/transfer", `{}`)
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("status=%d body=%s, want 400 when there's no target and no recommendation", resp.StatusCode, body)
 	}
@@ -475,7 +499,7 @@ func TestHTTPLeadershipTransferRequiresAI(t *testing.T) {
 	tc := bootTestCluster(t, false) // AI disabled
 	defer tc.shutdown()
 
-	resp, _ := tc.do(t, http.MethodPost, "/api/v1/ai/transfer", `{"target":1}`)
+	resp, _ := tc.doSigned(t, http.MethodPost, "/api/v1/ai/transfer", `{"target":1}`)
 	if resp.StatusCode != http.StatusNotFound {
 		t.Fatalf("status=%d, want 404 when AI is disabled", resp.StatusCode)
 	}

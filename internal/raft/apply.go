@@ -35,16 +35,29 @@ func (n *Node) applyCommitted() {
 
 		var data []byte
 		var applyErr error
+		var confPayload *ConfChangePayload
 		switch entry.Type {
 		case EntryNormal:
 			data, applyErr = n.fsm.Apply(entry)
 		case EntryNoOp:
 		case EntryConfChange:
+			var p ConfChangePayload
+			if err := gobDecode(entry.Data, &p); err == nil {
+				confPayload = &p
+			}
 			n.maybeProposeFinalize(entry)
 		}
 
 		n.mu.Lock()
 		n.lastApplied = idx
+		if entry.Type == EntryNoOp && n.role == Leader && n.config.Joint {
+			n.maybeProposeFinalizeLocked()
+		}
+		if confPayload != nil && confPayload.Finalize && !confPayload.LearnerOnly {
+			if n.role == Leader && !n.config.IsVoter(n.id) {
+				n.becomeFollowerLocked(n.currentTerm)
+			}
+		}
 		p, hasPending := n.pending[idx]
 		if hasPending {
 			delete(n.pending, idx)

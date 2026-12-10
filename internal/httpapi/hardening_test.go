@@ -142,7 +142,7 @@ func TestHTTPLeadershipTransferMalformedBodyIs400(t *testing.T) {
 
 	// A type-broken body must be a loud 400, not a silent fall-through to
 	// "use whatever the current recommendation says".
-	resp, body := tc.do(t, http.MethodPost, "/api/v1/ai/transfer", `{"target":"nope"}`)
+	resp, body := tc.doSigned(t, http.MethodPost, "/api/v1/ai/transfer", `{"target":"nope"}`)
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("malformed transfer body: status=%d body=%.120s, want 400", resp.StatusCode, body)
 	}

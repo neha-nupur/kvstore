@@ -212,11 +212,39 @@ func (s *Storage) LoadAllEntries() ([]LogEntry, error) {
 func (s *Storage) CompactLogUpTo(lastIncludedIndex uint64, remaining []LogEntry) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := s.log.Close(); err != nil {
+	logDir := filepath.Join(s.dir, "raftlog")
+	tmpDir := filepath.Join(s.dir, "raftlog.tmp")
+	_ = os.RemoveAll(tmpDir)
+	tmpWAL, err := wal.Open(tmpDir)
+	if err != nil {
 		return err
 	}
-	logDir := filepath.Join(s.dir, "raftlog")
-	if err := wal.RemoveAll(logDir); err != nil {
+	for _, e := range remaining {
+		var buf bytes.Buffer
+		if err := gob.NewEncoder(&buf).Encode(e); err != nil {
+			_ = tmpWAL.Close()
+			_ = os.RemoveAll(tmpDir)
+			return err
+		}
+		if _, err := tmpWAL.Append(buf.Bytes()); err != nil {
+			_ = tmpWAL.Close()
+			_ = os.RemoveAll(tmpDir)
+			return err
+		}
+	}
+	if err := tmpWAL.Close(); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return err
+	}
+
+	if err := s.log.Close(); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return err
+	}
+	if err := os.RemoveAll(logDir); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpDir, logDir); err != nil {
 		return err
 	}
 	w, err := wal.Open(logDir)
@@ -224,16 +252,7 @@ func (s *Storage) CompactLogUpTo(lastIncludedIndex uint64, remaining []LogEntry)
 		return err
 	}
 	s.log = w
-	for _, e := range remaining {
-		var buf bytes.Buffer
-		if err := gob.NewEncoder(&buf).Encode(e); err != nil {
-			return err
-		}
-		if _, err := s.log.Append(buf.Bytes()); err != nil {
-			return err
-		}
-	}
-	return s.log.Flush()
+	return nil
 }
 
 func (s *Storage) Close() error {

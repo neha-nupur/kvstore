@@ -31,6 +31,7 @@ func newSingleExtraNode(t *testing.T, baseDir string, id raft.NodeID, c *fault.C
 	if err != nil {
 		return nil, err
 	}
+	t.Cleanup(func() { _ = st.Close() })
 	clock := hlc.NewClock(uint64(id), int64(500*time.Millisecond))
 	engine := storage.NewEngine(clock)
 	transport := fault.NewSimTransport(id, c.Network())
@@ -42,6 +43,7 @@ func newSingleExtraNode(t *testing.T, baseDir string, id raft.NodeID, c *fault.C
 		return nil, err
 	}
 	engine.SetNode(node)
+	t.Cleanup(func() { node.Stop() })
 
 	return &extraNode{ID: id, Node: node, Engine: engine, Clock: clock}, nil
 }
@@ -108,5 +110,175 @@ func TestAddVoterViaJointConsensus(t *testing.T) {
 			t.Fatal("new voter never received replicated write")
 		}
 		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestJointConsensusRecoveryAfterLeaderCrash(t *testing.T) {
+	c := newTestCluster(t, 3)
+	leader, ok := c.WaitForLeader(3 * time.Second)
+	if !ok {
+		t.Fatal("no initial leader")
+	}
+
+	// Partition leader away from followers immediately after proposing joint change
+	// or add a 4th node, propose ConfChange, and stop the old leader if still joint;
+	// verify remaining voters elect a new leader and finalize C_new automatically.
+	newID := raft.NodeID(4)
+	extra, err := newSingleExtraNode(t, t.TempDir(), newID, c)
+	if err != nil {
+		t.Fatalf("create extra node: %v", err)
+	}
+	extra.Node.Start()
+	c.Network().Register(newID, extra.Node)
+
+	newVoters := map[raft.NodeID]string{}
+	for id, addr := range leader.Node.StatusSnapshot().Config.Voters {
+		newVoters[id] = addr
+	}
+	newVoters[newID] = fmt.Sprintf("sim://%d", newID)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := leader.Node.ProposeConfChange(ctx, newVoters); err != nil {
+		t.Fatalf("ProposeConfChange: %v", err)
+	}
+	// Stop old leader immediately; if it hadn't finalized yet, the new leader must recover & finalize.
+	_ = c.StopNode(leader.ID)
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		nl, hasLeader := c.WaitForLeader(500 * time.Millisecond)
+		if hasLeader {
+			st := nl.Node.StatusSnapshot()
+			if !st.Config.Joint && len(st.Config.Voters) == 4 {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("cluster did not finalize joint configuration after leader crash")
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+}
+
+func TestEvictedLeaderStepsDown(t *testing.T) {
+	c := newTestCluster(t, 4)
+	leader, ok := c.WaitForLeader(3 * time.Second)
+	if !ok {
+		t.Fatal("no initial leader")
+	}
+	evictedID := leader.ID
+
+	// Remove the current leader from Voters via ProposeConfChange.
+	newVoters := map[raft.NodeID]string{}
+	for id, addr := range leader.Node.StatusSnapshot().Config.Voters {
+		if id != evictedID {
+			newVoters[id] = addr
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := leader.Node.ProposeConfChange(ctx, newVoters); err != nil {
+		t.Fatalf("ProposeConfChange(remove leader): %v", err)
+	}
+
+	deadline := time.Now().Add(4 * time.Second)
+	for {
+		if !leader.Node.IsLeader() && !leader.Node.StatusSnapshot().Config.IsVoter(evictedID) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("evicted leader %d did not step down (isLeader=%v cfg=%v)",
+				evictedID, leader.Node.IsLeader(), leader.Node.StatusSnapshot().Config)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Evicted node must reject new proposals.
+	if _, err := leader.Node.Propose(context.Background(), []byte("stale")); err == nil {
+		t.Fatal("expected evicted leader to reject proposal")
+	}
+
+	// Remaining 3 voters must elect/retain a valid leader other than evictedID.
+	nl, hasLeader := c.WaitForLeader(3 * time.Second)
+	if !hasLeader || nl.ID == evictedID {
+		t.Fatalf("expected remaining voters to hold valid leader != %d, got %v (has=%v)", evictedID, nl, hasLeader)
+	}
+}
+
+func TestLearnerReplicationAndPromotionWorkflow(t *testing.T) {
+	c := newTestCluster(t, 3)
+	leader, ok := c.WaitForLeader(3 * time.Second)
+	if !ok {
+		t.Fatal("no initial leader")
+	}
+
+	// Write an initial key before adding learner 4.
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	txn, err := leader.Engine.Begin(ctx)
+	if err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	txn.Put("pre-learner", []byte("yes"))
+	if _, err := txn.Commit(ctx); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+
+	learnerID := raft.NodeID(4)
+	learner, err := newSingleExtraNode(t, t.TempDir(), learnerID, c)
+	if err != nil {
+		t.Fatalf("create learner node: %v", err)
+	}
+	learner.Node.Start()
+	c.Network().Register(learnerID, learner.Node)
+
+	if err := leader.Node.AddLearner(ctx, learnerID, fmt.Sprintf("sim://%d", learnerID)); err != nil {
+		t.Fatalf("AddLearner: %v", err)
+	}
+
+	// Wait for learner 4 to catch up and replicate "pre-learner".
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		val, found := learner.Engine.Store().Get("pre-learner", learner.Clock.Now())
+		if found && string(val) == "yes" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("learner never replicated pre-learner key")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Learner must not be a voter yet, and must not become leader.
+	if st := leader.Node.StatusSnapshot(); !st.Config.IsLearner(learnerID) || st.Config.IsVoter(learnerID) || learner.Node.IsLeader() {
+		t.Fatalf("unexpected learner status before promotion: %+v", st.Config)
+	}
+
+	// Promote learner -> voter via joint consensus.
+	if err := leader.Node.PromoteLearner(ctx, learnerID); err != nil {
+		t.Fatalf("PromoteLearner: %v", err)
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for {
+		st := leader.Node.StatusSnapshot()
+		if !st.Config.Joint && st.Config.IsVoter(learnerID) && !st.Config.IsLearner(learnerID) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("learner promotion never finalized: %+v", st.Config)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Add and remove a 5th learner without altering voter quorum.
+	if err := leader.Node.AddLearner(ctx, 5, "sim://5"); err != nil {
+		t.Fatalf("AddLearner 5: %v", err)
+	}
+	if err := leader.Node.RemoveLearner(ctx, 5); err != nil {
+		t.Fatalf("RemoveLearner 5: %v", err)
+	}
+	if st := leader.Node.StatusSnapshot(); st.Config.IsMember(5) || len(st.Config.Voters) != 4 {
+		t.Fatalf("unexpected config after RemoveLearner 5: %+v", st.Config)
 	}
 }

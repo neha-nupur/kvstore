@@ -14,6 +14,7 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	"kvstore/internal/ai"
@@ -52,14 +53,25 @@ type Config struct {
 	// HTTPClient is used for peer status polling; overridable in tests to
 	// point at httptest servers instead of real network addresses.
 	HTTPClient *http.Client
+
+	// AdminSecret configures HMAC-SHA256 authentication for mutating cluster
+	// administration endpoints (/api/v1/cluster/* and POST /api/v1/ai/transfer).
+	// When empty, all mutating admin endpoints fail closed.
+	AdminSecret string
+
+	// AdminAllowInsecureHTTP permits plain HTTP admin requests from non-loopback
+	// addresses (for controlled lab/container testing only).
+	AdminAllowInsecureHTTP bool
 }
 
 // Server is one node's HTTP surface: REST API, SSE hub, and dashboard.
 type Server struct {
-	cfg  Config
-	hub  *sseHub
-	mux  *http.ServeMux
-	http *http.Server
+	cfg    Config
+	hub    *sseHub
+	mux    *http.ServeMux
+	http   *http.Server
+	nonces *adminNonceCache
+	confMu sync.Mutex
 
 	adapter *adapter // implements ai.Executor + ai.StatsProvider
 
@@ -79,6 +91,7 @@ func NewServer(cfg Config) *Server {
 		cfg:      cfg,
 		hub:      newSSEHub(),
 		mux:      http.NewServeMux(),
+		nonces:   newAdminNonceCache(),
 		stopTick: make(chan struct{}),
 	}
 	s.adapter = newAdapter(cfg)
@@ -120,7 +133,10 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/v1/ai/forecast", s.withMiddleware("ai_forecast", s.handleAIForecast))
 	s.mux.HandleFunc("/api/v1/ai/query", s.withMiddleware("ai_query", s.handleAIQuery))
 	s.mux.HandleFunc("/api/v1/ai/usage", s.withMiddleware("ai_usage", s.handleAIUsage))
-	s.mux.HandleFunc("/api/v1/ai/transfer", s.withMiddleware("ai_transfer", s.handleLeadershipTransfer))
+	s.mux.HandleFunc("/api/v1/ai/transfer", s.withMiddleware("ai_transfer", s.requireAdminAuth(s.handleLeadershipTransfer)))
+
+	// Cluster administration (authenticated)
+	s.mux.HandleFunc("/api/v1/cluster/", s.withMiddleware("cluster_admin", s.requireAdminAuth(s.handleClusterAdmin)))
 
 	// Live stream
 	s.mux.HandleFunc("/api/v1/events", s.hub.ServeHTTP)

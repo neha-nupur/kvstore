@@ -50,6 +50,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"sync"
 	"time"
 
 	"kvstore/internal/client"
@@ -83,10 +84,26 @@ type coordRecord struct {
 // fsync'd WAL (separate from any shard's) so its decisions survive a
 // gateway restart independent of every shard it talks to.
 type coordinator struct {
-	log     *wal.WAL
-	clients map[shard.ID]*client.Client
-	ring    *shard.Ring
-	logger  *log.Logger
+	log       *wal.WAL
+	clients   map[shard.ID]*client.Client
+	ring      *shard.Ring
+	logger    *log.Logger
+	closeOnce sync.Once
+	closeErr  error
+}
+
+// Close flushes and closes the coordinator's decision log WAL. It is safe
+// to call multiple times.
+func (co *coordinator) Close() error {
+	if co == nil {
+		return nil
+	}
+	co.closeOnce.Do(func() {
+		if co.log != nil {
+			co.closeErr = co.log.Close()
+		}
+	})
+	return co.closeErr
 }
 
 func newCoordinator(dataDir string, clients map[shard.ID]*client.Client, ring *shard.Ring) (*coordinator, error) {
@@ -179,9 +196,10 @@ func (co *coordinator) ExecuteCrossShard(ctx context.Context, opsByShard map[sha
 		if err := co.appendRecord(coordRecord{Kind: recAbortDecision, TxnID: txnID, Shards: shardIDs}); err != nil {
 			co.logger.Printf("kvgateway: txn %d: failed to record abort decision: %v", txnID, err)
 		}
-		co.resolveAll(detachedContext(ctx), txnID, shardIDs, false)
-		if err := co.appendRecord(coordRecord{Kind: recDone, TxnID: txnID}); err != nil {
-			co.logger.Printf("kvgateway: txn %d: failed to record done-after-abort: %v", txnID, err)
+		if co.resolveAll(detachedContext(ctx), txnID, shardIDs, false) {
+			if err := co.appendRecord(coordRecord{Kind: recDone, TxnID: txnID}); err != nil {
+				co.logger.Printf("kvgateway: txn %d: failed to record done-after-abort: %v", txnID, err)
+			}
 		}
 		return prepareErr
 	}
@@ -189,30 +207,36 @@ func (co *coordinator) ExecuteCrossShard(ctx context.Context, opsByShard map[sha
 	if err := co.appendRecord(coordRecord{Kind: recCommitDecision, TxnID: txnID, Shards: shardIDs}); err != nil {
 		// Every shard is still only *prepared*, not told to commit, so
 		// aborting is still safe and correct here.
-		co.resolveAll(detachedContext(ctx), txnID, shardIDs, false)
+		if co.resolveAll(detachedContext(ctx), txnID, shardIDs, false) {
+			if err := co.appendRecord(coordRecord{Kind: recDone, TxnID: txnID}); err != nil {
+				co.logger.Printf("kvgateway: txn %d: failed to record done-after-decision-abort: %v", txnID, err)
+			}
+		}
 		return fmt.Errorf("kvgateway: failed to durably record commit decision, aborted instead: %w", err)
 	}
 
-	co.resolveAll(ctx, txnID, shardIDs, true)
-	if err := co.appendRecord(coordRecord{Kind: recDone, TxnID: txnID}); err != nil {
-		// The commit decision was durably recorded and all reachable shards
-		// were told to commit, so the transaction itself is committed from
-		// the caller's perspective; the missing "done" record only costs a
-		// redundant recovery pass on restart. Log it loudly.
-		co.logger.Printf("kvgateway: txn %d: failed to record done-after-commit: %v (recovery will re-check shards on restart)", txnID, err)
+	if co.resolveAll(detachedContext(ctx), txnID, shardIDs, true) {
+		if err := co.appendRecord(coordRecord{Kind: recDone, TxnID: txnID}); err != nil {
+			// The commit decision was durably recorded and all reachable shards
+			// were told to commit, so the transaction itself is committed from
+			// the caller's perspective; the missing "done" record only costs a
+			// redundant recovery pass on restart. Log it loudly.
+			co.logger.Printf("kvgateway: txn %d: failed to record done-after-commit: %v (recovery will re-check shards on restart)", txnID, err)
+		}
 	}
 	return nil
 }
 
 // resolveAll sends the commit-or-abort decision to every shard, retrying
-// transient failures a bounded number of times. A shard that still can't
-// be reached after retries is logged and left for the next recovery pass
-// (triggered by the next gateway restart) — the coordinator's WAL already
-// durably recorded the decision, so nothing is lost, only delayed.
-func (co *coordinator) resolveAll(ctx context.Context, txnID uint64, shards []shard.ID, commit bool) {
+// transient failures a bounded number of times. It returns true only if every
+// shard acknowledged resolution; if any shard remained unreachable, it returns
+// false so the caller does NOT write recDone and a future Recover pass retries.
+func (co *coordinator) resolveAll(ctx context.Context, txnID uint64, shards []shard.ID, commit bool) bool {
+	allOK := true
 	for _, id := range shards {
 		c, ok := co.clients[id]
 		if !ok {
+			allOK = false
 			continue
 		}
 		var err error
@@ -225,20 +249,27 @@ func (co *coordinator) resolveAll(ctx context.Context, txnID uint64, shards []sh
 			if err == nil {
 				break
 			}
+			done := false
 			select {
 			case <-time.After(time.Duration(attempt+1) * 75 * time.Millisecond):
 			case <-ctx.Done():
 				err = ctx.Err()
+				done = true
+			}
+			if done {
+				break
 			}
 		}
 		if err != nil {
+			allOK = false
 			verb := "abort"
 			if commit {
 				verb = "commit"
 			}
-			log.Printf("kvgateway: WARNING failed to %s txn %d on shard %s after retries: %v (will be retried on next coordinator recovery pass)", verb, txnID, id, err)
+			co.logger.Printf("kvgateway: WARNING failed to %s txn %d on shard %s after retries: %v (will be retried on next coordinator recovery pass)", verb, txnID, id, err)
 		}
 	}
+	return allOK
 }
 
 // detachedContext strips an expired/cancelled deadline from ctx while
@@ -297,7 +328,10 @@ func (co *coordinator) Recover(ctx context.Context, dataDir string) error {
 		} else {
 			log.Printf("kvgateway: recovering txn %d: replaying logged %v decision to shards %v", txnID, decisionName(decision.Kind), begin.Shards)
 		}
-		co.resolveAll(ctx, txnID, begin.Shards, commit)
+		if !co.resolveAll(ctx, txnID, begin.Shards, commit) {
+			co.logger.Printf("kvgateway: recovering txn %d: at least one shard unreachable; leaving unresolved for next recovery pass", txnID)
+			continue
+		}
 		if err := co.appendRecord(coordRecord{Kind: recDone, TxnID: txnID}); err != nil {
 			return fmt.Errorf("coordinator: failed to record recovery completion for txn %d: %w", txnID, err)
 		}

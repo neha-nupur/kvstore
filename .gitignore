@@ -1,9 +1,47 @@
+# OS & Editor
 .DS_Store
-__pycache__/
-*.py[cod]
+Thumbs.db
+.vscode/
+.idea/
+.freebuff/
+.preview_tmp/
+
+# Environment & Secrets
 .env
 .env.*
+!.env.example
+*.pem
+*.key
+
+# Local Databases, Runtime Data & Logs
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+*.log
+*.gob
+data*/
+
+# Build Artifacts & Binaries
+*.exe
+*.exe~
+/kvnode
+/kvgateway
+/kvctl
+/kvcontrol
+
+# Frontend Dependencies & Build Outputs
+node_modules/
+web/dist/
+web/tsconfig.tsbuildinfo
+
+# Python / TLA+ Scratch
+__pycache__/
+*.py[cod]
 venv/
 venv*/
 .venv/
-node_modules/
+
+# Internal Local-Only Development Audit Notes
+docs/PHASE_5_READINESS_AUDIT.md

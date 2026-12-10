@@ -491,3 +491,25 @@ func (s *Store) AlreadyApplied(txnID uint64) (hlc.Timestamp, bool) {
 	ts, ok := s.appliedTxns[txnID]
 	return ts, ok
 }
+
+// MaxCommittedTs returns the highest committed timestamp present in the store
+// (across all key versions and appliedTxns), or hlc.Zero if none exist.
+func (s *Store) MaxCommittedTs() hlc.Timestamp {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var maxTs hlc.Timestamp
+	for _, versions := range s.data {
+		if len(versions) > 0 {
+			ts := versions[len(versions)-1].Ts
+			if maxTs.Less(ts) {
+				maxTs = ts
+			}
+		}
+	}
+	for _, ts := range s.appliedTxns {
+		if maxTs.Less(ts) {
+			maxTs = ts
+		}
+	}
+	return maxTs
+}

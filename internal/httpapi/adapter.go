@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sort"
 
 	"kvstore/internal/ai"
 	"kvstore/internal/metrics"
+	"kvstore/internal/raft"
 )
 
 // adapter is the one place internal/httpapi bridges the raft/storage/
@@ -122,10 +124,48 @@ type nodeStatusJSON struct {
 
 	// Self-reported health, read directly off this node's own metrics
 	// registry — this is the data peers.go trusts when it polls us.
-	LatencyEWMAms float64 `json:"latency_ewma_ms"`
-	ErrorRate     float64 `json:"error_rate"`
-	QueueDepth    float64 `json:"queue_depth"`
-	LogLag        uint64  `json:"log_lag"`
+	LatencyEWMAms float64         `json:"latency_ewma_ms"`
+	ErrorRate     float64         `json:"error_rate"`
+	QueueDepth    float64         `json:"queue_depth"`
+	LogLag        uint64          `json:"log_lag"`
+	Membership    *membershipJSON `json:"membership,omitempty"`
+}
+
+type membershipMemberJSON struct {
+	NodeID uint64 `json:"node_id"`
+	Addr   string `json:"addr"`
+	Role   string `json:"role"`
+}
+
+type membershipJSON struct {
+	Voters    []membershipMemberJSON `json:"voters"`
+	OldVoters []membershipMemberJSON `json:"old_voters,omitempty"`
+	Learners  []membershipMemberJSON `json:"learners"`
+	Joint     bool                   `json:"joint"`
+}
+
+func mapToSortedMembers(m map[raft.NodeID]string, role string) []membershipMemberJSON {
+	out := make([]membershipMemberJSON, 0, len(m))
+	for id, addr := range m {
+		out = append(out, membershipMemberJSON{
+			NodeID: uint64(id),
+			Addr:   addr,
+			Role:   role,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].NodeID < out[j].NodeID
+	})
+	return out
+}
+
+func buildMembershipJSON(cfg raft.Configuration) *membershipJSON {
+	return &membershipJSON{
+		Voters:    mapToSortedMembers(cfg.Voters, "voter"),
+		OldVoters: mapToSortedMembers(cfg.OldVoters, "old_voter"),
+		Learners:  mapToSortedMembers(cfg.Learners, "learner"),
+		Joint:     cfg.Joint,
+	}
 }
 
 func (a *adapter) localStatusJSON() nodeStatusJSON {
@@ -154,6 +194,7 @@ func (a *adapter) localStatusJSON() nodeStatusJSON {
 		ErrorRate:     errRate,
 		QueueDepth:    snap.Gauges["inflight_ops"],
 		LogLag:        st.LastLogIdx - st.CommitIndex,
+		Membership:    buildMembershipJSON(st.Config),
 	}
 }
 

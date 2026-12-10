@@ -171,3 +171,60 @@ func TestGatewayShardOutageIsolatesErrorsToDeadShard(t *testing.T) {
 
 // compile-guard reference so the transport import stays meaningful if ops change.
 var _ = transport.OpPut
+
+func TestGatewayXTxnValidationAndSizeLimits(t *testing.T) {
+	addrA, shutdownA := bootShard(t, 1)
+	defer shutdownA()
+	m := shard.NewMap(map[shard.ID][]string{"only": {addrA}})
+	g := newTestGatewayWithCoordinator(t, m)
+
+	// 1. Oversize value -> 413
+	bigVal := strings.Repeat("v", 65*1024)
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/xtxn",
+		strings.NewReader(`{"ops":[{"kind":"put","key":"k1","value":"`+bigVal+`"}]}`))
+	g.handleXTxn(rr, req)
+	if rr.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("xtxn oversize value: status=%d, want 413", rr.Code)
+	}
+
+	// 2. Oversize raw body -> 413
+	hugeBody := strings.Repeat("x", 5<<20)
+	rr = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/xtxn",
+		strings.NewReader(`{"ops":[{"kind":"put","key":"k1","value":"`+hugeBody+`"}]}`))
+	g.handleXTxn(rr, req)
+	if rr.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("xtxn oversize body: status=%d, want 413", rr.Code)
+	}
+
+	// 3. Malformed JSON -> 400
+	rr = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/xtxn", strings.NewReader(`{"ops":[`))
+	g.handleXTxn(rr, req)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("xtxn malformed JSON: status=%d, want 400", rr.Code)
+	}
+
+	// 4. Empty key -> 400
+	rr = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/xtxn",
+		strings.NewReader(`{"ops":[{"kind":"put","key":"","value":"v"}]}`))
+	g.handleXTxn(rr, req)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("xtxn empty key: status=%d, want 400", rr.Code)
+	}
+
+	// 5. Too many ops (>128) -> 400
+	var ops []string
+	for i := 0; i < 129; i++ {
+		ops = append(ops, `{"kind":"put","key":"k","value":"v"}`)
+	}
+	rr = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/xtxn",
+		strings.NewReader(`{"ops":[`+strings.Join(ops, ",")+`]}`))
+	g.handleXTxn(rr, req)
+	if rr.Code != http.StatusBadRequest {
+		t.Fatalf("xtxn too many ops: status=%d, want 400", rr.Code)
+	}
+}

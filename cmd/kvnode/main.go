@@ -77,6 +77,32 @@ func parsePeerHTTP(s string) (map[uint64]string, error) {
 	return out, nil
 }
 
+// buildInitialClusterConfig constructs the initial Raft configuration and
+// client peer list. When join is true, -peers must be empty and the node boots
+// with an empty voter set so it cannot start an election or form a single-node
+// quorum before an existing cluster leader adds it as a learner.
+func buildInitialClusterConfig(id raft.NodeID, listenAddr, peersFlag string, join bool) (raft.Configuration, []string, error) {
+	if join {
+		if strings.TrimSpace(peersFlag) != "" {
+			return raft.Configuration{}, nil, fmt.Errorf("-join cannot be combined with non-empty -peers")
+		}
+		return raft.NewConfiguration(map[raft.NodeID]string{}), []string{listenAddr}, nil
+	}
+
+	peers, err := parsePeers(peersFlag)
+	if err != nil {
+		return raft.Configuration{}, nil, fmt.Errorf("bad -peers: %w", err)
+	}
+	if _, ok := peers[id]; !ok {
+		peers[id] = listenAddr
+	}
+	peerAddrs := make([]string, 0, len(peers))
+	for _, addr := range peers {
+		peerAddrs = append(peerAddrs, addr)
+	}
+	return raft.NewConfiguration(peers), peerAddrs, nil
+}
+
 // runAutoTransfer polls the AI engine's current leadership recommendation
 // and, if -ai-auto-transfer is enabled and this node is currently the
 // recommendation's current leader, calls the exact same
@@ -133,8 +159,10 @@ func main() {
 		tlsClientCA = flag.String("tls-client-ca", "", "PEM CA file; if set, enables mutual TLS (only clients with a cert signed by this CA are accepted)")
 
 		// --- HTTP API + dashboard ---
-		httpListen = flag.String("http-listen", "", "address for the HTTP API + dashboard; empty disables it entirely")
-		peerHTTP   = flag.String("peer-http", "", "comma separated id=host:port list of peers' HTTP addresses, enabling cross-node AI telemetry")
+		httpListen  = flag.String("http-listen", "", "address for the HTTP API + dashboard; empty disables it entirely")
+		peerHTTP    = flag.String("peer-http", "", "comma separated id=host:port list of peers' HTTP addresses, enabling cross-node AI telemetry")
+		joinFlag    = flag.Bool("join", false, "start this node in safe join mode with an empty initial Raft configuration (waits to be added as a learner by an existing cluster leader)")
+		adminSecret = flag.String("admin-secret", os.Getenv("KVNODE_ADMIN_SECRET"), "HMAC-SHA256 shared secret for mutating cluster admin HTTP endpoints (defaults to KVNODE_ADMIN_SECRET)")
 
 		// --- AI subsystem ---
 		aiFlag           = flag.Bool("ai", true, "enable the AI subsystem (anomaly detection, leader advisor, auto-tuner, NL query); has no effect unless -http-listen is also set")
@@ -150,12 +178,12 @@ func main() {
 	}
 	id := raft.NodeID(*idFlag)
 
-	peers, err := parsePeers(*peersFlag)
+	initialConfig, peerAddrs, err := buildInitialClusterConfig(id, *listenAddr, *peersFlag, *joinFlag)
 	if err != nil {
-		log.Fatalf("bad -peers: %v", err)
+		log.Fatalf("%v", err)
 	}
-	if _, ok := peers[id]; !ok {
-		peers[id] = *listenAddr
+	if *joinFlag {
+		log.Printf("[node %d] starting in safe join mode (empty initial Raft configuration; waiting to be added as learner)", id)
 	}
 
 	peerHTTPMap, err := parsePeerHTTP(*peerHTTP)
@@ -215,7 +243,6 @@ func main() {
 		SnapshotThreshold:  *snapThresh,
 	}
 
-	initialConfig := raft.NewConfiguration(peers)
 	node, err := raft.NewNode(opts, st, engine, tcpTransport, initialConfig)
 	if err != nil {
 		log.Fatalf("cannot create raft node: %v", err)
@@ -241,7 +268,7 @@ func main() {
 	if err := server.Start(); err != nil {
 		log.Fatalf("cannot start server: %v", err)
 	}
-	log.Printf("[node %d] listening on %s (tls=%v), peers=%v, data=%s", id, *listenAddr, *tlsFlag, peers, nodeDir)
+	log.Printf("[node %d] listening on %s (tls=%v), config=%s, data=%s", id, *listenAddr, *tlsFlag, initialConfig.String(), nodeDir)
 
 	// --- Optional HTTP API + dashboard + AI engine ---
 	var httpSrv *httpapi.Server
@@ -252,10 +279,6 @@ func main() {
 		// seeking client.Client that kvctl uses, dialing every known peer
 		// (including this node) rather than talking to the local engine
 		// directly — see PLAN.md §6.1 for why.
-		peerAddrs := make([]string, 0, len(peers))
-		for _, addr := range peers {
-			peerAddrs = append(peerAddrs, addr)
-		}
 		kvClient := client.New(peerAddrs)
 		if tlsClientCfg != nil {
 			kvClient = kvClient.WithTLS(tlsClientCfg)
@@ -279,7 +302,8 @@ func main() {
 		httpSrv = httpapi.NewServer(httpapi.Config{
 			Listen: *httpListen, Node: node, Engine: engine, KV: kvClient,
 			Metrics: reg, AI: aiEngine, PeerHTTP: peerHTTPMap, SelfID: uint64(id),
-			HTTPClient: &http.Client{Timeout: 1500 * time.Millisecond},
+			HTTPClient:  &http.Client{Timeout: 1500 * time.Millisecond},
+			AdminSecret: *adminSecret,
 		})
 		if err := httpSrv.Start(); err != nil {
 			log.Fatalf("cannot start http api: %v", err)

@@ -304,7 +304,7 @@ func (n *Node) HandleRequestVote(args *RequestVoteArgs) *RequestVoteReply {
 		// be stale and the deadline check alone would let it vote against
 		// its own leadership. Followers use deadline freshness instead.
 		hasLiveLeader := n.hasLeader && (n.role == Leader || time.Now().Before(n.electionDeadline))
-		if logIsUpToDate && !hasLiveLeader {
+		if n.config.IsVoter(n.id) && n.config.IsVoter(args.CandidateID) && logIsUpToDate && !hasLiveLeader {
 			return &RequestVoteReply{Term: n.currentTerm, VoteGranted: true}
 		}
 		return &RequestVoteReply{Term: n.currentTerm, VoteGranted: false}
@@ -314,7 +314,7 @@ func (n *Node) HandleRequestVote(args *RequestVoteArgs) *RequestVoteReply {
 		n.becomeFollowerLocked(args.Term)
 	}
 
-	if !n.config.IsVoter(args.CandidateID) && !n.config.IsVoter(n.id) {
+	if !n.config.IsVoter(n.id) || !n.config.IsVoter(args.CandidateID) {
 		return &RequestVoteReply{Term: n.currentTerm, VoteGranted: false}
 	}
 

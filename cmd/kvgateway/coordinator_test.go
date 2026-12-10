@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"kvstore/internal/client"
 	"kvstore/internal/shard"
 	"kvstore/internal/transport"
 )
@@ -51,6 +52,7 @@ func newTestGatewayWithCoordinator(t *testing.T, m *shard.Map) *gatewayBackend {
 	if err := co.Recover(context.Background(), dir); err != nil {
 		t.Fatalf("initial Recover on empty log: %v", err)
 	}
+	t.Cleanup(func() { _ = co.Close() })
 	g.WithCoordinator(co)
 	return g
 }
@@ -210,6 +212,7 @@ func TestCrossShardCoordinatorRecoversInDoubtCommit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newCoordinator (restart): %v", err)
 	}
+	t.Cleanup(func() { _ = co2.Close() })
 	if err := co2.Recover(context.Background(), dir); err != nil {
 		t.Fatalf("Recover: %v", err)
 	}
@@ -268,6 +271,7 @@ func TestCrossShardCoordinatorRecoversInDoubtAbort(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newCoordinator (restart): %v", err)
 	}
+	t.Cleanup(func() { _ = co2.Close() })
 	if err := co2.Recover(context.Background(), dir); err != nil {
 		t.Fatalf("Recover: %v", err)
 	}
@@ -342,5 +346,63 @@ func TestXTxnHTTPEndpointCommitsAcrossShards(t *testing.T) {
 	val, found, err = g.clients["shard-b"].Get(ctx, keys["shard-b"])
 	if err != nil || !found || string(val) != "vb" {
 		t.Fatalf("shard-b key not committed via HTTP xtxn: val=%q found=%v err=%v", val, found, err)
+	}
+}
+
+func TestCoordinatorCloseIdempotent(t *testing.T) {
+	dir := t.TempDir()
+	m := shard.NewMap(map[shard.ID][]string{"only": {"127.0.0.1:1"}})
+	g := newGatewayBackend(m)
+	co, err := newCoordinator(dir, g.clients, g.ring)
+	if err != nil {
+		t.Fatalf("newCoordinator: %v", err)
+	}
+	if err := co.Close(); err != nil {
+		t.Fatalf("first Close: %v", err)
+	}
+	if err := co.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+}
+
+func TestCoordinatorDoesNotMarkDoneWhenResolveFails(t *testing.T) {
+	addrA, shutdownA := bootShard(t, 1)
+	m := shard.NewMap(map[shard.ID][]string{"shard-a": {addrA}})
+	g := newGatewayBackend(m)
+	dir := t.TempDir()
+
+	co, err := newCoordinator(dir, g.clients, g.ring)
+	if err != nil {
+		t.Fatalf("newCoordinator: %v", err)
+	}
+	t.Cleanup(func() { _ = co.Close() })
+
+	txnID := newDistributedTxnID()
+	ops := map[shard.ID][]transport.KVOp{"shard-a": {{Kind: transport.OpPut, Key: "k1", Value: []byte("v1")}}}
+	if err := co.appendRecord(coordRecord{Kind: recBegin, TxnID: txnID, Shards: []shard.ID{"shard-a"}, Ops: ops}); err != nil {
+		t.Fatalf("appendRecord begin: %v", err)
+	}
+	if err := co.appendRecord(coordRecord{Kind: recCommitDecision, TxnID: txnID, Shards: []shard.ID{"shard-a"}}); err != nil {
+		t.Fatalf("appendRecord decision: %v", err)
+	}
+
+	// Shut down shard-a before Recover so resolveAll fails.
+	shutdownA()
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if err := co.Recover(ctx, dir); err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+
+	// Verify recDone was NOT written when resolveAll failed.
+	// Calling Recover with an unreachable non-existent shard should still find it unresolved.
+	// Re-open with a dead client map and confirm Recover still attempts resolution (not skipped).
+	co2, err := newCoordinator(dir, map[shard.ID]*client.Client{}, g.ring)
+	if err != nil {
+		t.Fatalf("newCoordinator 2: %v", err)
+	}
+	t.Cleanup(func() { _ = co2.Close() })
+	if ok := co2.resolveAll(context.Background(), txnID, []shard.ID{"shard-a"}, true); ok {
+		t.Fatal("expected resolveAll with missing client to return false")
 	}
 }

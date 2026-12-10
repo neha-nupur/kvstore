@@ -1,12 +1,11 @@
 # syntax=docker/dockerfile:1
 
 # ---- build stage ----------------------------------------------------------
-# The module has zero external dependencies (see go.mod), so this build
-# never touches the network beyond pulling the base image itself — no
-# go.sum, no vendor directory, no proxy configuration to get right.
-FROM golang:1.22-bookworm AS build
+# The three runtime binaries (kvnode, kvgateway, kvctl) use only the Go
+# standard library; go.sum is copied alongside go.mod for reproducible builds.
+FROM golang:1.25-bookworm AS build
 WORKDIR /src
-COPY go.mod ./
+COPY go.mod go.sum ./
 COPY cmd/ ./cmd/
 COPY internal/ ./internal/
 

@@ -18,7 +18,9 @@ package test
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"testing"
 	"time"
@@ -26,6 +28,7 @@ import (
 	"github.com/anishathalye/porcupine"
 
 	"kvstore/internal/raft"
+	"kvstore/internal/storage"
 )
 
 // kvEvent is the model-level view of one operation: what a client asked
@@ -83,7 +86,22 @@ func registerModel() porcupine.Model {
 	}
 
 	return porcupine.Model{
-		Partition:      porcupine.NoPartition,
+		Partition: func(history []porcupine.Operation) [][]porcupine.Operation {
+			buckets := make(map[string][]porcupine.Operation)
+			order := make([]string, 0)
+			for _, op := range history {
+				ev := op.Input.(kvEvent)
+				if _, seen := buckets[ev.Key]; !seen {
+					order = append(order, ev.Key)
+				}
+				buckets[ev.Key] = append(buckets[ev.Key], op)
+			}
+			out := make([][]porcupine.Operation, 0, len(order))
+			for _, k := range order {
+				out = append(out, buckets[k])
+			}
+			return out
+		},
 		PartitionEvent: porcupine.NoPartitionEvent,
 		Init:           initState,
 		Step:           step,
@@ -130,6 +148,7 @@ func TestLinearizableKVOpsUnderPartitionChurn(t *testing.T) {
 	var wg sync.WaitGroup
 	totalOK := 0
 	totalRetries := 0
+	ambiguousPuts := 0
 	skippedGets := 0
 
 	for cid := 0; cid < clients; cid++ {
@@ -149,16 +168,21 @@ func TestLinearizableKVOpsUnderPartitionChurn(t *testing.T) {
 
 				switch i % 3 {
 				case 0, 1: // 2/3 puts
-					// Retry-to-success with the SAME key/value: a put that
-					// errored may or may not have taken effect (commit
-					// timeout after the entry was proposed), so it can't be
-					// omitted from the history — but re-committing an
-					// identical value is idempotent at the MVCC layer, so
-					// retrying until success keeps the history complete
-					// and sound.
+					// Retry only when the failed attempt is guaranteed NOT to
+					// have committed (Begin failure, ErrNotLeader before append,
+					// ErrProposalDropped overwritten before commit, ErrConflict,
+					// or ErrFenced). Ambiguous commit errors such as
+					// ErrProposalTimeout may have already replicated and
+					// committed on a quorum before the caller timed out;
+					// starting a second transaction with a new TxnID after an
+					// intervening write would execute the write twice and
+					// create a non-linearizable ABA history. Record ambiguous
+					// puts as open/indeterminate operations (Return=MaxInt64)
+					// instead of re-issuing them.
 					val := fmt.Sprintf("c%d-%d", cid, i)
 					committed := false
-					for !committed {
+					ambiguous := false
+					for !committed && !ambiguous {
 						select {
 						case <-stop:
 							return
@@ -178,14 +202,34 @@ func TestLinearizableKVOpsUnderPartitionChurn(t *testing.T) {
 						txn.Put(key, []byte(val))
 						if _, err := txn.Commit(ctx); err != nil {
 							txn.Rollback()
+							if isDefinitelyUncommittedPutErr(err) {
+								mu.Lock()
+								totalRetries++
+								mu.Unlock()
+								continue
+							}
 							mu.Lock()
-							totalRetries++
+							ambiguousPuts++
 							mu.Unlock()
-							continue
+							ambiguous = true
+							break
 						}
 						committed = true
 					}
 					in, out = kvEvent{Op: "put", Key: key, Value: val}, kvEvent{Op: "put", Key: key}
+					if ambiguous {
+						call := start.UnixNano()
+						mu.Lock()
+						history = append(history, porcupine.Operation{
+							ClientId: cid,
+							Input:    in,
+							Call:     call,
+							Output:   out,
+							Return:   math.MaxInt64,
+						})
+						mu.Unlock()
+						continue
+					}
 				default: // 1/3 gets
 					// GETs are read-only: an errored one had no effect and
 					// may be omitted from the history safely.
@@ -265,12 +309,13 @@ func TestLinearizableKVOpsUnderPartitionChurn(t *testing.T) {
 
 	mu.Lock()
 	n := len(history)
-	retries, skipped := totalRetries, skippedGets
+	completed := totalOK
+	retries, ambiguous, skipped := totalRetries, ambiguousPuts, skippedGets
 	mu.Unlock()
-	t.Logf("history: %d ops (%d put retries during churn, %d gets skipped)", n, retries, skipped)
+	t.Logf("history: %d ops (%d completed, %d put retries, %d ambiguous puts, %d gets skipped)", n, completed, retries, ambiguous, skipped)
 
-	if n < 50 {
-		t.Fatalf("too few successful ops (%d) to be meaningful", n)
+	if completed < 50 {
+		t.Fatalf("too few completed ops (%d) to be meaningful", completed)
 	}
 
 	res := porcupine.CheckOperationsTimeout(registerModel(), history, 60*time.Second)
@@ -313,4 +358,13 @@ func TestLinearizabilityCheckerDetectsStaleReads(t *testing.T) {
 	if res := porcupine.CheckOperationsTimeout(registerModel(), history, 10*time.Second); res != porcupine.Ok {
 		t.Fatal("checker rejected a correct history — model is too strict")
 	}
+}
+
+func isDefinitelyUncommittedPutErr(err error) bool {
+	if errors.Is(err, raft.ErrNotLeader) || errors.Is(err, raft.ErrProposalDropped) {
+		return true
+	}
+	var conflict *storage.ErrConflict
+	var fenced *storage.ErrFenced
+	return errors.As(err, &conflict) || errors.As(err, &fenced)
 }

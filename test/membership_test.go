@@ -137,20 +137,43 @@ func TestJointConsensusRecoveryAfterLeaderCrash(t *testing.T) {
 	}
 	newVoters[newID] = fmt.Sprintf("sim://%d", newID)
 
+	prevTerm := leader.Node.Term()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	if err := leader.Node.ProposeConfChange(ctx, newVoters); err != nil {
 		t.Fatalf("ProposeConfChange: %v", err)
+	}
+	// Ensure node 4 has received the joint entry before simulating leader crash,
+	// otherwise killing a voter leaves only {2,3} configured (2/4 < C_new majority).
+	joinWait := time.Now().Add(2 * time.Second)
+	for time.Now().Before(joinWait) {
+		if extra.Node.StatusSnapshot().Config.IsVoter(newID) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !extra.Node.StatusSnapshot().Config.IsVoter(newID) {
+		t.Fatal("extra node did not receive C_{old,new} before leader crash")
 	}
 	// Stop old leader immediately; if it hadn't finalized yet, the new leader must recover & finalize.
 	_ = c.StopNode(leader.ID)
 
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		nl, hasLeader := c.WaitForLeader(500 * time.Millisecond)
-		if hasLeader {
-			st := nl.Node.StatusSnapshot()
-			if !st.Config.Joint && len(st.Config.Voters) == 4 {
+		var candidateStatuses []raft.Status
+		if nl, hasLeader := c.Leader(); hasLeader {
+			candidateStatuses = append(candidateStatuses, nl.Node.StatusSnapshot())
+		}
+		if est := extra.Node.StatusSnapshot(); est.Role == raft.Leader {
+			candidateStatuses = append(candidateStatuses, est)
+		}
+		for _, st := range candidateStatuses {
+			if st.Role == raft.Leader &&
+				st.Term > prevTerm &&
+				st.Config.IsVoter(st.ID) &&
+				!st.Config.Joint &&
+				len(st.Config.Voters) == 4 &&
+				st.Config.IsVoter(newID) {
 				return
 			}
 		}

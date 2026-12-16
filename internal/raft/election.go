@@ -46,6 +46,7 @@ func (n *Node) startElection(skipPreVote bool) {
 
 	// ---- Phase 1: pre-vote (disruptive-server protection) ----
 	prevoteOK := skipPreVote
+	n.electionsStarted.Add(1)
 	if !prevoteOK {
 		prevoteOK = n.runPreVote(cfg, members, self, term, lastIndex, lastTerm)
 		if !prevoteOK {
@@ -237,6 +238,7 @@ func (n *Node) tryBecomeLeader(term uint64) {
 	n.role = Leader
 	n.leaderID = n.id
 	n.hasLeader = true
+	n.leaderChanges.Add(1)
 
 	last := n.lastIndexLocked()
 	n.nextIndex = make(map[NodeID]uint64)

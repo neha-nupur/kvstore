@@ -45,6 +45,12 @@ func (t Timestamp) String() string {
 
 var Zero = Timestamp{}
 
+// IsZero reports whether t is the zero/unset HLC timestamp (used for
+// backward compatibility with wire messages that do not carry HLC metadata).
+func (t Timestamp) IsZero() bool {
+	return t.Physical == 0 && t.Logical == 0 && t.NodeID == 0
+}
+
 type PhysicalClock func() int64
 
 func DefaultPhysicalClock() int64 {
@@ -101,7 +107,41 @@ func (c *Clock) Now() Timestamp {
 	return c.last
 }
 
-var ErrClockDriftExceeded = fmt.Errorf("hlc: remote clock drift exceeds maximum tolerated skew")
+var (
+	ErrClockDriftExceeded = fmt.Errorf("hlc: remote clock drift exceeds maximum tolerated skew")
+	ErrInvalidTimestamp   = fmt.Errorf("hlc: malformed remote timestamp")
+)
+
+// MaxDrift returns the configured maximum tolerated forward physical skew in nanoseconds.
+func (c *Clock) MaxDrift() int64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.maxDrift
+}
+
+// ObserveRemote validates a remote wire timestamp and advances the local HLC to
+// maintain the causal ordering invariant (post-event timestamp strictly > remote):
+//   - Zero timestamps are treated as omitted for backward compatibility (no error, no advance).
+//   - Non-zero timestamps with Physical <= 0 are rejected with ErrInvalidTimestamp.
+//   - Remote timestamps more than maxDrift ahead of local physical time are rejected
+//     with ErrClockDriftExceeded instead of silently clamping (which would break causality).
+func (c *Clock) ObserveRemote(remote Timestamp) (Timestamp, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if remote.IsZero() {
+		return c.last, nil
+	}
+	if remote.Physical <= 0 {
+		return Timestamp{}, ErrInvalidTimestamp
+	}
+
+	pt := c.physicalNow()
+	if c.maxDrift > 0 && remote.Physical-pt > c.maxDrift {
+		return Timestamp{}, ErrClockDriftExceeded
+	}
+	return c.advanceLocked(pt, remote), nil
+}
 
 func (c *Clock) Update(remote Timestamp) (Timestamp, error) {
 	c.mu.Lock()
@@ -118,6 +158,10 @@ func (c *Clock) Update(remote Timestamp) (Timestamp, error) {
 		}
 	}
 
+	return c.advanceLocked(pt, remote), nil
+}
+
+func (c *Clock) advanceLocked(pt int64, remote Timestamp) Timestamp {
 	switch {
 	case pt > c.last.Physical && pt > remote.Physical:
 		c.last = Timestamp{Physical: pt, Logical: 0, NodeID: c.nodeID}
@@ -134,5 +178,5 @@ func (c *Clock) Update(remote Timestamp) (Timestamp, error) {
 	default:
 		c.last = Timestamp{Physical: pt, Logical: 0, NodeID: c.nodeID}
 	}
-	return c.last, nil
+	return c.last
 }

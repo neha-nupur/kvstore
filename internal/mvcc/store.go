@@ -2,22 +2,31 @@ package mvcc
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/gob"
+	"encoding/hex"
 	"errors"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"kvstore/internal/hlc"
+	"kvstore/internal/shard"
 )
 
-var ErrWriteConflict = errors.New("mvcc: write-write conflict under snapshot isolation")
+var (
+	ErrWriteConflict = errors.New("mvcc: write-write conflict under snapshot isolation")
+	ErrRangeFenced   = errors.New("mvcc: partition range fenced after shard migration cutover")
+)
 
 type Version struct {
-	Value   []byte
-	Ts      hlc.Timestamp
-	TxnID   uint64
-	Deleted bool
+	Value       []byte
+	Ts          hlc.Timestamp
+	TxnID       uint64
+	Deleted     bool
+	ExpiresAtNs int64
 }
 
 // Intent is an uncommitted write set held on behalf of a prepared but not
@@ -35,9 +44,10 @@ type Intent struct {
 }
 
 type WriteOp struct {
-	Key    string
-	Value  []byte
-	Delete bool
+	Key         string
+	Value       []byte
+	Delete      bool
+	ExpiresAtNs int64
 }
 
 type CommitRequest struct {
@@ -49,9 +59,17 @@ type CommitRequest struct {
 }
 
 type CommitOutcome struct {
-	Committed     bool
-	ConflictKeys  []string
-	AppliedCommit hlc.Timestamp
+	Committed         bool
+	ConflictKeys      []string
+	FencedByMigration string
+	AppliedCommit     hlc.Timestamp
+}
+
+// PartitionKeyData holds the sorted version history for a single key transferred
+// during shard rebalancing.
+type PartitionKeyData struct {
+	Key      string
+	Versions []Version
 }
 
 type Store struct {
@@ -66,6 +84,10 @@ type Store struct {
 	// section for the full protocol this participates in.
 	intents  map[uint64]Intent
 	keyLocks map[string]uint64 // key -> txnID currently holding an intent lock on it
+
+	// fenced tracks partitions (migrationID -> PartitionSpec) whose authoritative
+	// ownership has cut over to another shard and must reject stale writes.
+	fenced map[string]shard.PartitionSpec
 }
 
 func NewStore() *Store {
@@ -74,6 +96,7 @@ func NewStore() *Store {
 		appliedTxns: make(map[uint64]hlc.Timestamp),
 		intents:     make(map[uint64]Intent),
 		keyLocks:    make(map[string]uint64),
+		fenced:      make(map[string]shard.PartitionSpec),
 	}
 }
 
@@ -84,6 +107,9 @@ func (s *Store) Get(key string, asOf hlc.Timestamp) ([]byte, bool) {
 	for i := len(versions) - 1; i >= 0; i-- {
 		if versions[i].Ts.LessEq(asOf) {
 			if versions[i].Deleted {
+				return nil, false
+			}
+			if versions[i].ExpiresAtNs > 0 && asOf.Physical >= versions[i].ExpiresAtNs {
 				return nil, false
 			}
 			return versions[i].Value, true
@@ -123,13 +149,41 @@ func (s *Store) CheckConflicts(writeSet []string, beginTs hlc.Timestamp) []strin
 	return conflicts
 }
 
+func (s *Store) isKeyFencedLocked(key string) (string, bool) {
+	for migID, spec := range s.fenced {
+		if spec.MatchesKey(key) {
+			return migID, true
+		}
+	}
+	return "", false
+}
+
+// CheckFenced reports whether any key in keys belongs to an actively fenced partition.
+func (s *Store) CheckFenced(keys []string) (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, k := range keys {
+		if migID, ok := s.isKeyFencedLocked(k); ok {
+			return migID, true
+		}
+	}
+	return "", false
+}
+
 func (s *Store) ApplyCommit(req CommitRequest) CommitOutcome {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if ts, done := s.appliedTxns[req.TxnID]; done {
+		return CommitOutcome{Committed: true, AppliedCommit: ts}
+	}
+
 	writeKeys := make([]string, len(req.Writes))
 	for i, w := range req.Writes {
 		writeKeys[i] = w.Key
+		if migID, fenced := s.isKeyFencedLocked(w.Key); fenced {
+			return CommitOutcome{Committed: false, FencedByMigration: migID, ConflictKeys: []string{w.Key}}
+		}
 	}
 	var conflicts []string
 	for _, key := range writeKeys {
@@ -190,7 +244,7 @@ func (s *Store) ApplyCommit(req CommitRequest) CommitOutcome {
 		if pos < len(versions) && versions[pos].Ts.Equal(req.CommitTs) && versions[pos].TxnID == req.TxnID {
 			continue
 		}
-		v := Version{Value: w.Value, Ts: req.CommitTs, TxnID: req.TxnID, Deleted: w.Delete}
+		v := Version{Value: w.Value, Ts: req.CommitTs, TxnID: req.TxnID, Deleted: w.Delete, ExpiresAtNs: w.ExpiresAtNs}
 		versions = append(versions, Version{})
 		copy(versions[pos+1:], versions[pos:])
 		versions[pos] = v
@@ -225,6 +279,9 @@ func (s *Store) PrepareTxn(txnID uint64, beginTs hlc.Timestamp, writes []WriteOp
 	}
 
 	for _, w := range writes {
+		if _, fenced := s.isKeyFencedLocked(w.Key); fenced {
+			return false, []string{w.Key}
+		}
 		if ts, has := s.latestVersionTsLocked(w.Key); has && beginTs.Less(ts) {
 			conflicts = append(conflicts, w.Key)
 			continue
@@ -265,7 +322,7 @@ func (s *Store) CommitPrepared(txnID uint64, commitTs hlc.Timestamp) (outcome Co
 	}
 
 	for _, w := range intent.Writes {
-		v := Version{Value: w.Value, Ts: commitTs, TxnID: txnID, Deleted: w.Delete}
+		v := Version{Value: w.Value, Ts: commitTs, TxnID: txnID, Deleted: w.Delete, ExpiresAtNs: w.ExpiresAtNs}
 		versions := s.data[w.Key]
 		pos := sort.Search(len(versions), func(i int) bool {
 			return commitTs.LessEq(versions[i].Ts)
@@ -393,6 +450,7 @@ func (s *Store) ScanLatest(prefix string, limit int) []KV {
 	if limit > 0 && limit < cap {
 		cap = limit
 	}
+	nowNs := time.Now().UnixNano()
 	out := make([]KV, 0, cap)
 	for _, k := range keys {
 		if limit > 0 && len(out) >= limit {
@@ -403,7 +461,7 @@ func (s *Store) ScanLatest(prefix string, limit int) []KV {
 			continue
 		}
 		latest := versions[len(versions)-1]
-		if latest.Deleted {
+		if latest.Deleted || (latest.ExpiresAtNs > 0 && nowNs >= latest.ExpiresAtNs) {
 			continue
 		}
 		out = append(out, KV{Key: k, Value: latest.Value})
@@ -433,12 +491,19 @@ type persistedState struct {
 	// rejected.
 	Intents  map[uint64]Intent
 	KeyLocks map[string]uint64
+	Fenced   map[string]shard.PartitionSpec
 }
 
 func (s *Store) Snapshot() ([]byte, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	ps := persistedState{Data: s.data, AppliedTxns: s.appliedTxns, Intents: s.intents, KeyLocks: s.keyLocks}
+	ps := persistedState{
+		Data:        s.data,
+		AppliedTxns: s.appliedTxns,
+		Intents:     s.intents,
+		KeyLocks:    s.keyLocks,
+		Fenced:      s.fenced,
+	}
 	var buf bytes.Buffer
 	if err := gob.NewEncoder(&buf).Encode(ps); err != nil {
 		return nil, err
@@ -467,11 +532,222 @@ func (s *Store) Restore(data []byte) error {
 	if ps.KeyLocks == nil {
 		ps.KeyLocks = make(map[string]uint64)
 	}
+	if ps.Fenced == nil {
+		ps.Fenced = make(map[string]shard.PartitionSpec)
+	}
 	s.data = ps.Data
 	s.appliedTxns = ps.AppliedTxns
 	s.intents = ps.Intents
 	s.keyLocks = ps.KeyLocks
+	s.fenced = ps.Fenced
 	return nil
+}
+
+func hashLatestLivePairs(pairs []KV) string {
+	h := sha256.New()
+	var lenBuf [8]byte
+	for _, p := range pairs {
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(p.Key)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write([]byte(p.Key))
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(p.Value)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write(p.Value)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// ExportPartition extracts committed key versions, matching 2PC intents, applied
+// dedup entries, max committed HLC, and a deterministic live-KV digest for spec.
+func (s *Store) ExportPartition(spec shard.PartitionSpec) (
+	keys []PartitionKeyData,
+	intents []Intent,
+	applied map[uint64]hlc.Timestamp,
+	maxTs hlc.Timestamp,
+	digest string,
+) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	var matchedKeys []string
+	for k := range s.data {
+		if spec.MatchesKey(k) {
+			matchedKeys = append(matchedKeys, k)
+		}
+	}
+	sort.Strings(matchedKeys)
+
+	var livePairs []KV
+	for _, k := range matchedKeys {
+		vers := s.data[k]
+		if len(vers) == 0 {
+			continue
+		}
+		vc := make([]Version, len(vers))
+		for i, v := range vers {
+			var vb []byte
+			if len(v.Value) > 0 {
+				vb = append([]byte(nil), v.Value...)
+			}
+			vc[i] = Version{Value: vb, Ts: v.Ts, TxnID: v.TxnID, Deleted: v.Deleted, ExpiresAtNs: v.ExpiresAtNs}
+			if maxTs.Less(v.Ts) {
+				maxTs = v.Ts
+			}
+		}
+		keys = append(keys, PartitionKeyData{Key: k, Versions: vc})
+		latest := vc[len(vc)-1]
+		if !latest.Deleted {
+			livePairs = append(livePairs, KV{Key: k, Value: latest.Value})
+		}
+	}
+
+	for _, intent := range s.intents {
+		var matched []WriteOp
+		for _, w := range intent.Writes {
+			if spec.MatchesKey(w.Key) {
+				var vb []byte
+				if len(w.Value) > 0 {
+					vb = append([]byte(nil), w.Value...)
+				}
+				matched = append(matched, WriteOp{Key: w.Key, Value: vb, Delete: w.Delete})
+			}
+		}
+		if len(matched) > 0 {
+			intents = append(intents, Intent{TxnID: intent.TxnID, BeginTs: intent.BeginTs, Writes: matched})
+		}
+	}
+	sort.Slice(intents, func(i, j int) bool { return intents[i].TxnID < intents[j].TxnID })
+
+	applied = make(map[uint64]hlc.Timestamp, len(s.appliedTxns))
+	for txnID, ts := range s.appliedTxns {
+		applied[txnID] = ts
+	}
+	return keys, intents, applied, maxTs, hashLatestLivePairs(livePairs)
+}
+
+// ComputePartitionDigest deterministically summarizes the live committed state and
+// unresolved intents covering spec.
+func (s *Store) ComputePartitionDigest(spec shard.PartitionSpec) (liveKeys int, totalVersions int, pendingIntents int, digest string) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	var matched []string
+	for k := range s.data {
+		if spec.MatchesKey(k) {
+			matched = append(matched, k)
+		}
+	}
+	sort.Strings(matched)
+
+	var livePairs []KV
+	for _, k := range matched {
+		vers := s.data[k]
+		totalVersions += len(vers)
+		if len(vers) > 0 && !vers[len(vers)-1].Deleted {
+			liveKeys++
+			livePairs = append(livePairs, KV{Key: k, Value: vers[len(vers)-1].Value})
+		}
+	}
+	for _, in := range s.intents {
+		for _, w := range in.Writes {
+			if spec.MatchesKey(w.Key) {
+				pendingIntents++
+				break
+			}
+		}
+	}
+	return liveKeys, totalVersions, pendingIntents, hashLatestLivePairs(livePairs)
+}
+
+// ImportPartition atomically merges transferred MVCC versions, intents, and appliedTxns
+// in sorted timestamp order without duplicating existing versions.
+func (s *Store) ImportPartition(keys []PartitionKeyData, intents []Intent, applied map[uint64]hlc.Timestamp) (importedKeys int, importedIntents int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for _, pk := range keys {
+		existing := s.data[pk.Key]
+		changed := false
+		for _, v := range pk.Versions {
+			pos := sort.Search(len(existing), func(i int) bool {
+				return v.Ts.LessEq(existing[i].Ts)
+			})
+			if pos < len(existing) && existing[pos].Ts.Equal(v.Ts) && existing[pos].TxnID == v.TxnID {
+				continue
+			}
+			var vb []byte
+			if len(v.Value) > 0 {
+				vb = append([]byte(nil), v.Value...)
+			}
+			existing = append(existing, Version{})
+			copy(existing[pos+1:], existing[pos:])
+			existing[pos] = Version{Value: vb, Ts: v.Ts, TxnID: v.TxnID, Deleted: v.Deleted, ExpiresAtNs: v.ExpiresAtNs}
+			changed = true
+		}
+		if changed {
+			s.data[pk.Key] = existing
+			importedKeys++
+		}
+	}
+	for txnID, ts := range applied {
+		if _, exists := s.appliedTxns[txnID]; !exists {
+			s.appliedTxns[txnID] = ts
+		}
+	}
+	for _, in := range intents {
+		if _, exists := s.intents[in.TxnID]; exists {
+			continue
+		}
+		if _, done := s.appliedTxns[in.TxnID]; done {
+			continue
+		}
+		conflict := false
+		for _, w := range in.Writes {
+			if lockedBy, locked := s.keyLocks[w.Key]; locked && lockedBy != in.TxnID {
+				conflict = true
+				break
+			}
+		}
+		if conflict {
+			continue
+		}
+		cpWrites := append([]WriteOp(nil), in.Writes...)
+		s.intents[in.TxnID] = Intent{TxnID: in.TxnID, BeginTs: in.BeginTs, Writes: cpWrites}
+		for _, w := range cpWrites {
+			s.keyLocks[w.Key] = in.TxnID
+		}
+		importedIntents++
+	}
+	return importedKeys, importedIntents
+}
+
+// SetPartitionFence records a Raft-replicated fence blocking future writes to spec.
+func (s *Store) SetPartitionFence(migrationID string, spec shard.PartitionSpec) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.fenced == nil {
+		s.fenced = make(map[string]shard.PartitionSpec)
+	}
+	s.fenced[migrationID] = spec
+}
+
+// PurgePartition deletes obsolete key data covered by spec without removing active
+// partition fences. Keys currently held by an unresolved 2PC intent lock are skipped.
+func (s *Store) PurgePartition(spec shard.PartitionSpec) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	removed := 0
+	for k := range s.data {
+		if !spec.MatchesKey(k) {
+			continue
+		}
+		if _, locked := s.keyLocks[k]; locked {
+			continue
+		}
+		delete(s.data, k)
+		removed++
+	}
+	return removed
 }
 
 // PendingIntents reports how many cross-shard transactions currently hold
@@ -483,6 +759,12 @@ func (s *Store) PendingIntents() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return len(s.intents)
+}
+
+func (s *Store) AppliedTxnsCount() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.appliedTxns)
 }
 
 func (s *Store) AlreadyApplied(txnID uint64) (hlc.Timestamp, bool) {

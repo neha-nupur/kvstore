@@ -118,129 +118,136 @@ func (d *DB) UpdateMemberRole(ctx context.Context, orgID, targetUserID, newRole 
 	if !rbac.IsValidRole(newRole) {
 		return repository.OrgMembership{}, fmt.Errorf("%w: invalid role %q", repository.ErrValidation, newRole)
 	}
-	tx, err := d.beginTx(ctx)
-	if err != nil {
-		return repository.OrgMembership{}, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	var curRole string
-	err = tx.QueryRowContext(ctx, d.q(`
-		SELECT role_name FROM org_memberships WHERE org_id = ? AND user_id = ? AND status = 'active'`+d.forUpdateClause()),
-		orgID, targetUserID,
-	).Scan(&curRole)
-	if errors.Is(err, sql.ErrNoRows) {
-		return repository.OrgMembership{}, repository.ErrNotFound
-	}
-	if err != nil {
-		return repository.OrgMembership{}, err
-	}
-	if curRole == rbac.RoleOrgOwner && newRole != rbac.RoleOrgOwner {
-		ownerCount, err := d.lockAndCountOwners(ctx, tx, orgID)
+	err := runTxRetry(ctx, func() error {
+		tx, err := d.beginTx(ctx)
 		if err != nil {
-			return repository.OrgMembership{}, err
+			return err
 		}
-		if ownerCount <= 1 {
-			return repository.OrgMembership{}, fmt.Errorf("%w: cannot demote the last organization owner", repository.ErrPreconditionFailed)
+		defer func() { _ = tx.Rollback() }()
+
+		var curRole string
+		err = tx.QueryRowContext(ctx, d.q(`
+			SELECT role_name FROM org_memberships WHERE org_id = ? AND user_id = ? AND status = 'active'`+d.forUpdateClause()),
+			orgID, targetUserID,
+		).Scan(&curRole)
+		if errors.Is(err, sql.ErrNoRows) {
+			return repository.ErrNotFound
 		}
-	}
-	if _, err := tx.ExecContext(ctx, d.q(`
-		UPDATE org_memberships SET role_name = ?, updated_at = ? WHERE org_id = ? AND user_id = ?`),
-		newRole, time.Now().UTC(), orgID, targetUserID,
-	); err != nil {
-		return repository.OrgMembership{}, err
-	}
-	if err := tx.Commit(); err != nil {
+		if err != nil {
+			return err
+		}
+		if curRole == rbac.RoleOrgOwner && newRole != rbac.RoleOrgOwner {
+			ownerCount, err := d.lockAndCountOwners(ctx, tx, orgID)
+			if err != nil {
+				return err
+			}
+			if ownerCount <= 1 {
+				return fmt.Errorf("%w: cannot demote the last organization owner", repository.ErrPreconditionFailed)
+			}
+		}
+		if _, err := tx.ExecContext(ctx, d.q(`
+			UPDATE org_memberships SET role_name = ?, updated_at = ? WHERE org_id = ? AND user_id = ?`),
+			newRole, time.Now().UTC(), orgID, targetUserID,
+		); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
+	if err != nil {
 		return repository.OrgMembership{}, err
 	}
 	return d.GetOrgMembership(ctx, orgID, targetUserID)
 }
 
 func (d *DB) RemoveOrgMember(ctx context.Context, orgID, targetUserID string) error {
-	tx, err := d.beginTx(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	var curRole string
-	err = tx.QueryRowContext(ctx, d.q(`
-		SELECT role_name FROM org_memberships WHERE org_id = ? AND user_id = ? AND status = 'active'`+d.forUpdateClause()),
-		orgID, targetUserID,
-	).Scan(&curRole)
-	if errors.Is(err, sql.ErrNoRows) {
-		return repository.ErrNotFound
-	}
-	if err != nil {
-		return err
-	}
-	if curRole == rbac.RoleOrgOwner {
-		ownerCount, err := d.lockAndCountOwners(ctx, tx, orgID)
+	return runTxRetry(ctx, func() error {
+		tx, err := d.beginTx(ctx)
 		if err != nil {
 			return err
 		}
-		if ownerCount <= 1 {
-			return fmt.Errorf("%w: cannot remove the last organization owner", repository.ErrPreconditionFailed)
+		defer func() { _ = tx.Rollback() }()
+
+		var curRole string
+		err = tx.QueryRowContext(ctx, d.q(`
+			SELECT role_name FROM org_memberships WHERE org_id = ? AND user_id = ? AND status = 'active'`+d.forUpdateClause()),
+			orgID, targetUserID,
+		).Scan(&curRole)
+		if errors.Is(err, sql.ErrNoRows) {
+			return repository.ErrNotFound
 		}
-	}
-	if _, err := tx.ExecContext(ctx, d.q(`DELETE FROM org_memberships WHERE org_id = ? AND user_id = ?`), orgID, targetUserID); err != nil {
-		return err
-	}
-	return tx.Commit()
+		if err != nil {
+			return err
+		}
+		if curRole == rbac.RoleOrgOwner {
+			ownerCount, err := d.lockAndCountOwners(ctx, tx, orgID)
+			if err != nil {
+				return err
+			}
+			if ownerCount <= 1 {
+				return fmt.Errorf("%w: cannot remove the last organization owner", repository.ErrPreconditionFailed)
+			}
+		}
+		if _, err := tx.ExecContext(ctx, d.q(`DELETE FROM org_memberships WHERE org_id = ? AND user_id = ?`), orgID, targetUserID); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
 }
 
 func (d *DB) TransferOrgOwnership(ctx context.Context, orgID, currentOwnerID, newOwnerID string) error {
 	if currentOwnerID == newOwnerID {
 		return fmt.Errorf("%w: target user is already owner", repository.ErrValidation)
 	}
-	tx, err := d.beginTx(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
+	return runTxRetry(ctx, func() error {
+		tx, err := d.beginTx(ctx)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
 
-	// Lock both memberships in deterministic user_id order to prevent deadlocks.
-	rows, err := tx.QueryContext(ctx, d.q(`
-		SELECT user_id, role_name FROM org_memberships
-		WHERE org_id = ? AND user_id IN (?, ?) AND status = 'active'
-		ORDER BY user_id`+d.forUpdateClause()), orgID, currentOwnerID, newOwnerID)
-	if err != nil {
-		return err
-	}
-	roles := make(map[string]string, 2)
-	for rows.Next() {
-		var uid, role string
-		if err := rows.Scan(&uid, &role); err != nil {
+		// Lock both memberships in deterministic user_id order to prevent deadlocks.
+		rows, err := tx.QueryContext(ctx, d.q(`
+			SELECT user_id, role_name FROM org_memberships
+			WHERE org_id = ? AND user_id IN (?, ?) AND status = 'active'
+			ORDER BY user_id`+d.forUpdateClause()), orgID, currentOwnerID, newOwnerID)
+		if err != nil {
+			return err
+		}
+		roles := make(map[string]string, 2)
+		for rows.Next() {
+			var uid, role string
+			if err := rows.Scan(&uid, &role); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			roles[uid] = role
+		}
+		if err := rows.Err(); err != nil {
 			_ = rows.Close()
 			return err
 		}
-		roles[uid] = role
-	}
-	if err := rows.Err(); err != nil {
 		_ = rows.Close()
-		return err
-	}
-	_ = rows.Close()
 
-	curRole, ok := roles[currentOwnerID]
-	if !ok {
-		return repository.ErrNotFound
-	}
-	if curRole != rbac.RoleOrgOwner {
-		return fmt.Errorf("%w: actor is not an organization owner", repository.ErrPreconditionFailed)
-	}
-	if _, ok := roles[newOwnerID]; !ok {
-		return repository.ErrNotFound
-	}
+		curRole, ok := roles[currentOwnerID]
+		if !ok {
+			return repository.ErrNotFound
+		}
+		if curRole != rbac.RoleOrgOwner {
+			return fmt.Errorf("%w: actor is not an organization owner", repository.ErrPreconditionFailed)
+		}
+		if _, ok := roles[newOwnerID]; !ok {
+			return repository.ErrNotFound
+		}
 
-	now := time.Now().UTC()
-	if _, err := tx.ExecContext(ctx, d.q(`UPDATE org_memberships SET role_name = ?, updated_at = ? WHERE org_id = ? AND user_id = ?`), rbac.RoleOrgOwner, now, orgID, newOwnerID); err != nil {
-		return err
-	}
-	if _, err := tx.ExecContext(ctx, d.q(`UPDATE org_memberships SET role_name = ?, updated_at = ? WHERE org_id = ? AND user_id = ?`), rbac.RoleOrgAdmin, now, orgID, currentOwnerID); err != nil {
-		return err
-	}
-	return tx.Commit()
+		now := time.Now().UTC()
+		if _, err := tx.ExecContext(ctx, d.q(`UPDATE org_memberships SET role_name = ?, updated_at = ? WHERE org_id = ? AND user_id = ?`), rbac.RoleOrgOwner, now, orgID, newOwnerID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, d.q(`UPDATE org_memberships SET role_name = ?, updated_at = ? WHERE org_id = ? AND user_id = ?`), rbac.RoleOrgAdmin, now, orgID, currentOwnerID); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
 }
 
 func (d *DB) CreateInvitation(ctx context.Context, orgID, email, roleName, tokenHash, invitedBy string, expiresAt time.Time) (repository.OrgInvitation, error) {

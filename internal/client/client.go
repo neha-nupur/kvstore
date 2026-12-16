@@ -8,6 +8,8 @@ import (
 	"sync"
 	"time"
 
+	"kvstore/internal/explorer"
+	"kvstore/internal/hlc"
 	"kvstore/internal/transport"
 )
 
@@ -23,12 +25,20 @@ type Client struct {
 }
 
 func New(addrs []string) *Client {
+	clk := hlc.NewClock(0, int64(500*time.Millisecond))
 	return &Client{
 		addrs:   append([]string{}, addrs...),
-		tp:      transport.NewTCPTransport(),
+		tp:      transport.NewTCPTransport().WithClock(clk),
 		retries: 6,
 		backoff: 100 * time.Millisecond,
 	}
+}
+
+// WithClock overrides the Hybrid Logical Clock used by the client transport
+// for request/reply causal timestamp propagation (nil disables client stamping).
+func (c *Client) WithClock(clk *hlc.Clock) *Client {
+	c.tp = c.tp.WithClock(clk)
+	return c
 }
 
 // WithTLS enables TLS for every call this client makes. A nil cfg is a
@@ -124,6 +134,105 @@ func (c *Client) Put(ctx context.Context, key string, value []byte) error {
 	return err
 }
 
+func (c *Client) PutWithExpiresAt(ctx context.Context, key string, value []byte, expiresAtNs int64) error {
+	_, err := c.do(ctx, transport.ClientRequest{Op: transport.OpPut, Key: key, Value: value, ExpiresAtNs: expiresAtNs})
+	return err
+}
+
+func (c *Client) PutWithTTL(ctx context.Context, key string, value []byte, ttl time.Duration) error {
+	var exp int64
+	if ttl > 0 {
+		exp = time.Now().Add(ttl).UnixNano()
+	}
+	return c.PutWithExpiresAt(ctx, key, value, exp)
+}
+
+func (c *Client) Explore(ctx context.Context, req transport.ExploreRequest) (*transport.ExploreReply, error) {
+	reply, err := c.do(ctx, transport.ClientRequest{
+		Op:      transport.OpExplore,
+		Explore: &req,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if reply.Explore == nil {
+		return nil, errors.New("client: empty explore response")
+	}
+	return reply.Explore, nil
+}
+
+func (c *Client) InspectKey(ctx context.Context, req transport.ExploreRequest) (*explorer.KeyInspection, error) {
+	req.Kind = transport.ExploreInspectKey
+	rep, err := c.Explore(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if rep.Inspection == nil {
+		return nil, errors.New("client: missing inspection payload")
+	}
+	return rep.Inspection, nil
+}
+
+func (c *Client) QueryKeys(ctx context.Context, req transport.ExploreRequest) (*explorer.KeyListResult, error) {
+	req.Kind = transport.ExploreQueryKeys
+	rep, err := c.Explore(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if rep.KeyList == nil {
+		return nil, errors.New("client: missing key_list payload")
+	}
+	return rep.KeyList, nil
+}
+
+func (c *Client) InspectKeyVersion(ctx context.Context, req transport.ExploreRequest) (*explorer.VersionSummary, error) {
+	req.Kind = transport.ExploreKeyVersion
+	rep, err := c.Explore(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if rep.Version == nil {
+		return nil, errors.New("client: missing version payload")
+	}
+	return rep.Version, nil
+}
+
+func (c *Client) CompareKeyVersions(ctx context.Context, req transport.ExploreRequest) (*explorer.VersionComparison, error) {
+	req.Kind = transport.ExploreCompareVersions
+	rep, err := c.Explore(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if rep.Comparison == nil {
+		return nil, errors.New("client: missing comparison payload")
+	}
+	return rep.Comparison, nil
+}
+
+func (c *Client) ShardStats(ctx context.Context, shardID string) (*explorer.ShardStatistics, error) {
+	rep, err := c.Explore(ctx, transport.ExploreRequest{
+		Kind:    transport.ExploreShardStats,
+		ShardID: shardID,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if rep.Stats == nil {
+		return nil, errors.New("client: missing stats payload")
+	}
+	return rep.Stats, nil
+}
+
+func (c *Client) ParticipantTxns(ctx context.Context) ([]explorer.TransactionInspection, error) {
+	rep, err := c.Explore(ctx, transport.ExploreRequest{
+		Kind: transport.ExploreParticipantTxns,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return rep.Txns, nil
+}
+
 func (c *Client) Delete(ctx context.Context, key string) error {
 	_, err := c.do(ctx, transport.ClientRequest{Op: transport.OpDelete, Key: key})
 	return err
@@ -168,4 +277,38 @@ func (c *Client) Status(ctx context.Context, addr string) (string, error) {
 		return "", err
 	}
 	return reply.StatusText, nil
+}
+
+// InspectShardStatus queries peers in priority order (leader first) to obtain
+// authoritative live Raft membership and leadership metadata over TCP.
+func (c *Client) InspectShardStatus(ctx context.Context) (*transport.ShardStatusSummary, error) {
+	targets := c.currentTargets()
+	var fallback *transport.ShardStatusSummary
+	var lastErr error
+	for _, addr := range targets {
+		cctx, cancel := context.WithTimeout(ctx, 1200*time.Millisecond)
+		reply, err := c.tp.ClientCall(cctx, addr, transport.ClientRequest{Op: transport.OpStatus})
+		cancel()
+		if err != nil {
+			c.clearLeader(addr)
+			lastErr = err
+			continue
+		}
+		if reply.StatusInfo != nil {
+			if reply.StatusInfo.Role == "leader" {
+				c.setLeader(addr)
+				return reply.StatusInfo, nil
+			}
+			if fallback == nil || reply.StatusInfo.Term >= fallback.Term {
+				fallback = reply.StatusInfo
+			}
+		}
+	}
+	if fallback != nil {
+		return fallback, nil
+	}
+	if lastErr == nil {
+		lastErr = ErrNoLeaderFound
+	}
+	return nil, lastErr
 }

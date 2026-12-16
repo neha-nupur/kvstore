@@ -36,8 +36,8 @@ func (d *DB) RegisterUser(ctx context.Context, email, name, passwordHash string)
 	}
 	_, err := d.SQL.ExecContext(ctx, d.q(`
 		INSERT INTO users (id, email, name, status, password_hash, email_verified, mfa_enabled, mfa_secret_enc, created_at, updated_at)
-		VALUES (?, ?, ?, 'active', ?, 0, 0, '', ?, ?)`),
-		u.ID, u.Email, u.Name, u.PasswordHash, now, now,
+		VALUES (?, ?, ?, 'active', ?, ?, ?, '', ?, ?)`),
+		u.ID, u.Email, u.Name, u.PasswordHash, false, false, now, now,
 	)
 	if err != nil {
 		if isUniqueErr(err) {
@@ -182,7 +182,7 @@ func (d *DB) VerifyEmailToken(ctx context.Context, tokenHash string) (string, er
 	if _, err := tx.ExecContext(ctx, d.q(`UPDATE email_verifications SET used_at = ? WHERE id = ?`), now, id); err != nil {
 		return "", err
 	}
-	if _, err := tx.ExecContext(ctx, d.q(`UPDATE users SET email_verified = 1, updated_at = ? WHERE id = ?`), now, userID); err != nil {
+	if _, err := tx.ExecContext(ctx, d.q(`UPDATE users SET email_verified = ?, updated_at = ? WHERE id = ?`), true, now, userID); err != nil {
 		return "", err
 	}
 	return userID, tx.Commit()
@@ -270,46 +270,61 @@ func (d *DB) GetSessionByID(ctx context.Context, sessionID string) (repository.S
 // refresh token is presented (token reuse), all sessions for that user are revoked
 // and reuseDetected=true is returned.
 func (d *DB) RotateSessionRefresh(ctx context.Context, oldRefreshHash, newRefreshHash string, newExpiresAt time.Time) (repository.Session, bool, error) {
-	tx, err := d.beginTx(ctx)
-	if err != nil {
-		return repository.Session{}, false, err
-	}
-	defer func() { _ = tx.Rollback() }()
+	var out repository.Session
+	var reuseDetected bool
+	err := runTxRetry(ctx, func() error {
+		reuseDetected = false
+		tx, err := d.beginTx(ctx)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
 
-	var s repository.Session
-	var rev sql.NullTime
-	err = tx.QueryRowContext(ctx, d.q(`
-		SELECT id, user_id, refresh_hash, user_agent, ip_addr, expires_at, revoked_at, last_used_at, created_at
-		FROM sessions WHERE refresh_hash = ? OR prev_refresh_hash = ?`+d.forUpdateClause()), oldRefreshHash, oldRefreshHash).
-		Scan(&s.ID, &s.UserID, &s.RefreshHash, &s.UserAgent, &s.IPAddr, &s.ExpiresAt, &rev, &s.LastUsedAt, &s.CreatedAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return repository.Session{}, false, repository.ErrNotFound
-	}
-	if err != nil {
-		return repository.Session{}, false, err
-	}
-	now := time.Now().UTC()
-	if rev.Valid || s.RefreshHash != oldRefreshHash {
-		// Refresh token reuse detected (revoked session OR already-rotated token)
-		// — revoke all active sessions for this user.
-		_, _ = tx.ExecContext(ctx, d.q(`UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL`), now, s.UserID)
-		_ = tx.Commit()
-		return repository.Session{}, true, repository.ErrNotFound
-	}
-	if now.After(s.ExpiresAt) {
-		return repository.Session{}, false, repository.ErrNotFound
-	}
+		var s repository.Session
+		var rev sql.NullTime
+		err = tx.QueryRowContext(ctx, d.q(`
+			SELECT id, user_id, refresh_hash, user_agent, ip_addr, expires_at, revoked_at, last_used_at, created_at
+			FROM sessions WHERE refresh_hash = ? OR prev_refresh_hash = ?`+d.forUpdateClause()), oldRefreshHash, oldRefreshHash).
+			Scan(&s.ID, &s.UserID, &s.RefreshHash, &s.UserAgent, &s.IPAddr, &s.ExpiresAt, &rev, &s.LastUsedAt, &s.CreatedAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			return repository.ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		now := time.Now().UTC()
+		if rev.Valid || s.RefreshHash != oldRefreshHash {
+			// Refresh token reuse detected (revoked session OR already-rotated token)
+			// — revoke all active sessions for this user.
+			if _, rerr := tx.ExecContext(ctx, d.q(`UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL`), now, s.UserID); rerr != nil {
+				return rerr
+			}
+			if cerr := tx.Commit(); cerr != nil {
+				return cerr
+			}
+			reuseDetected = true
+			return repository.ErrNotFound
+		}
+		if now.After(s.ExpiresAt) {
+			return repository.ErrNotFound
+		}
 
-	s.RefreshHash = newRefreshHash
-	s.ExpiresAt = newExpiresAt.UTC()
-	s.LastUsedAt = now
-	if _, err := tx.ExecContext(ctx, d.q(`
-		UPDATE sessions SET prev_refresh_hash = ?, refresh_hash = ?, expires_at = ?, last_used_at = ? WHERE id = ?`),
-		oldRefreshHash, s.RefreshHash, s.ExpiresAt, now, s.ID,
-	); err != nil {
-		return repository.Session{}, false, err
-	}
-	return s, false, tx.Commit()
+		s.RefreshHash = newRefreshHash
+		s.ExpiresAt = newExpiresAt.UTC()
+		s.LastUsedAt = now
+		if _, err := tx.ExecContext(ctx, d.q(`
+			UPDATE sessions SET prev_refresh_hash = ?, refresh_hash = ?, expires_at = ?, last_used_at = ? WHERE id = ?`),
+			oldRefreshHash, s.RefreshHash, s.ExpiresAt, now, s.ID,
+		); err != nil {
+			return err
+		}
+		if cerr := tx.Commit(); cerr != nil {
+			return cerr
+		}
+		out = s
+		return nil
+	})
+	return out, reuseDetected, err
 }
 
 func (d *DB) ListUserSessions(ctx context.Context, userID string) ([]repository.Session, error) {
@@ -365,14 +380,10 @@ func (d *DB) SetMFASecret(ctx context.Context, userID, secretEnc string, enable 
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	en := 0
-	if enable {
-		en = 1
-	}
 	now := time.Now().UTC()
 	if _, err := tx.ExecContext(ctx, d.q(`
 		UPDATE users SET mfa_secret_enc = ?, mfa_enabled = ?, updated_at = ? WHERE id = ?`),
-		secretEnc, en, now, userID,
+		secretEnc, enable, now, userID,
 	); err != nil {
 		return err
 	}
@@ -399,7 +410,7 @@ func (d *DB) DisableMFA(ctx context.Context, userID string) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 	now := time.Now().UTC()
-	if _, err := tx.ExecContext(ctx, d.q(`UPDATE users SET mfa_enabled = 0, mfa_secret_enc = '', updated_at = ? WHERE id = ?`), now, userID); err != nil {
+	if _, err := tx.ExecContext(ctx, d.q(`UPDATE users SET mfa_enabled = ?, mfa_secret_enc = '', updated_at = ? WHERE id = ?`), false, now, userID); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, d.q(`DELETE FROM mfa_recovery_codes WHERE user_id = ?`), userID); err != nil {

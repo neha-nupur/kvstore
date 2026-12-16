@@ -21,6 +21,22 @@ var sqlFS embed.FS
 // transactions and records each applied version in schema_migrations.
 // Calling Run multiple times is idempotent.
 func Run(ctx context.Context, db *sql.DB, driver string) (int, error) {
+	if driver == config.DriverPostgres {
+		// Serialize concurrent startup/package migrations across processes using a session advisory lock.
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			return 0, fmt.Errorf("migrations: acquire postgres conn: %w", err)
+		}
+		defer func() { _ = conn.Close() }()
+		const lockID int64 = 748291043
+		if _, err := conn.ExecContext(ctx, "SELECT pg_advisory_lock($1)", lockID); err != nil {
+			return 0, fmt.Errorf("migrations: acquire advisory lock: %w", err)
+		}
+		defer func() {
+			_, _ = conn.ExecContext(context.Background(), "SELECT pg_advisory_unlock($1)", lockID)
+		}()
+	}
+
 	if err := ensureMigrationsTable(ctx, db, driver); err != nil {
 		return 0, err
 	}

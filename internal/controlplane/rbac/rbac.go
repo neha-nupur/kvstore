@@ -6,55 +6,86 @@ import "slices"
 
 // System role identifiers.
 const (
-	RoleOrgOwner     = "org_owner"
-	RoleOrgAdmin     = "org_admin"
+	RoleOrgOwner      = "org_owner"
+	RoleOrgAdmin      = "org_admin"
 	RoleSecurityAdmin = "security_admin"
-	RoleInfraAdmin   = "infra_admin"
-	RoleDeveloper    = "developer"
-	RoleOperator     = "operator"
-	RoleAnalyst      = "analyst"
-	RoleBillingAdmin = "billing_admin"
-	RoleReadOnly     = "read_only"
+	RoleInfraAdmin    = "infra_admin"
+	RoleDeveloper     = "developer"
+	RoleOperator      = "operator"
+	RoleAnalyst       = "analyst"
+	RoleBillingAdmin  = "billing_admin"
+	RoleReadOnly      = "read_only"
 )
 
 // Permission constants.
 const (
-	PermOrgRead       = "org:read"
-	PermOrgUpdate     = "org:update"
-	PermOrgDelete     = "org:delete"
-	PermOrgBilling    = "org:billing"
-	PermProjectRead   = "project:read"
-	PermProjectWrite  = "project:write"
-	PermEnvRead       = "env:read"
-	PermEnvWrite      = "env:write"
-	PermTeamRead      = "team:read"
-	PermTeamWrite     = "team:write"
-	PermMemberRead    = "member:read"
-	PermMemberInvite  = "member:invite"
-	PermMemberManage  = "member:manage"
-	PermClusterRead           = "cluster:read"
-	PermClusterWrite          = "cluster:write"
-	PermClusterArchive        = "cluster:archive"
-	PermClusterHealthRead     = "cluster:health:read"
-	PermClusterHealthRefresh  = "cluster:health:refresh"
-	PermClusterQuorumValidate = "cluster:quorum:validate"
-	PermNodeRead              = "node:read"
-	PermNodeWrite             = "node:write"
-	PermShardRead     = "shard:read"
-	PermShardWrite    = "shard:write"
-	PermDataRead      = "data:read"
-	PermDataWrite     = "data:write"
-	PermTxnManage     = "txn:manage"
-	PermMonitoring    = "monitoring:read"
-	PermAnalytics     = "analytics:read"
-	PermAIAssistant   = "ai:query"
-	PermAlertManage   = "alert:manage"
-	PermBackupManage  = "backup:manage"
-	PermAPIKeyRead    = "apikey:read"
-	PermAPIKeyManage  = "apikey:manage"
-	PermSecurityRead  = "security:read"
-	PermSecurityManage = "security:manage"
-	PermAuditRead     = "audit:read"
+	PermOrgRead                = "org:read"
+	PermOrgUpdate              = "org:update"
+	PermOrgDelete              = "org:delete"
+	PermOrgBilling             = "org:billing"
+	PermProjectRead            = "project:read"
+	PermProjectWrite           = "project:write"
+	PermEnvRead                = "env:read"
+	PermEnvWrite               = "env:write"
+	PermTeamRead               = "team:read"
+	PermTeamWrite              = "team:write"
+	PermMemberRead             = "member:read"
+	PermMemberInvite           = "member:invite"
+	PermMemberManage           = "member:manage"
+	PermClusterRead            = "cluster:read"
+	PermClusterWrite           = "cluster:write"
+	PermClusterArchive         = "cluster:archive"
+	PermClusterHealthRead      = "cluster:health:read"
+	PermClusterHealthRefresh   = "cluster:health:refresh"
+	PermClusterQuorumValidate  = "cluster:quorum:validate"
+	PermClusterDriftRead       = "cluster:drift:read"
+	PermClusterOperationRead   = "cluster:operation:read"
+	PermClusterOperationManage = "cluster:operation:manage"
+	PermClusterScale           = "cluster:scale"
+	PermNodeRead               = "node:read"
+	PermNodeWrite              = "node:write"
+	PermNodeDrain              = "node:drain"
+	PermDataPlaneCredRead      = "dataplane:cred:read"
+	PermDataPlaneCredManage    = "dataplane:cred:manage"
+	PermShardRead              = "shard:read"
+	PermShardWrite             = "shard:write"
+	PermShardPlan              = "shard:plan"
+	PermShardRebalance         = "shard:rebalance"
+	PermTopologyRead           = "topology:read"
+	PermTopologyManage         = "topology:manage"
+	PermDataRead               = "data:read"
+	PermDataKeysList           = "data:keys:list"
+	PermDataHistoryRead        = "data:history:read"
+	PermDataTxnsRead           = "data:transactions:read"
+	PermDataMetadataRead       = "data:metadata:read"
+	PermDataExport             = "data:export"
+	PermDataWrite              = "data:write"
+	PermTxnManage              = "txn:manage"
+	PermMonitoring             = "monitoring:read"
+	PermTelemetryRead          = "telemetry:read"
+	PermTelemetryQuery         = "telemetry:query"
+	PermTelemetryManage        = "telemetry:manage"
+	PermAlertsRead             = "alerts:read"
+	PermAlertsManage           = "alerts:manage"
+	PermAlertsSilence          = "alerts:silence"
+	PermNotificationsManage    = "notifications:manage"
+	PermAnalytics              = "analytics:read"
+	PermAIAssistant            = "ai:query"
+	PermAlertManage            = "alert:manage"
+	PermBackupManage           = "backup:manage"
+	PermBackupRead             = "backup:read"
+	PermBackupCreate           = "backup:create"
+	PermBackupVerify           = "backup:verify"
+	PermBackupPolicyManage     = "backup:policy:manage"
+	PermBackupRetentionManage  = "backup:retention:manage"
+	PermRestoreRead            = "restore:read"
+	PermRestoreValidate        = "restore:validate"
+	PermRestoreExecute         = "restore:execute"
+	PermAPIKeyRead             = "apikey:read"
+	PermAPIKeyManage           = "apikey:manage"
+	PermSecurityRead           = "security:read"
+	PermSecurityManage         = "security:manage"
+	PermAuditRead              = "audit:read"
 )
 
 // SystemRoles lists all 9 predefined roles in display/hierarchy order.
@@ -75,55 +106,65 @@ var rolePermissions = map[string][]string{
 		PermOrgRead, PermOrgUpdate, PermOrgDelete, PermOrgBilling,
 		PermProjectRead, PermProjectWrite, PermEnvRead, PermEnvWrite,
 		PermTeamRead, PermTeamWrite, PermMemberRead, PermMemberInvite, PermMemberManage,
-		PermClusterRead, PermClusterWrite, PermClusterArchive, PermClusterHealthRead, PermClusterHealthRefresh, PermClusterQuorumValidate, PermNodeRead, PermNodeWrite, PermShardRead, PermShardWrite,
-		PermDataRead, PermDataWrite, PermTxnManage,
-		PermMonitoring, PermAnalytics, PermAIAssistant, PermAlertManage, PermBackupManage,
+		PermClusterRead, PermClusterWrite, PermClusterArchive, PermClusterHealthRead, PermClusterHealthRefresh, PermClusterQuorumValidate, PermClusterDriftRead, PermClusterOperationRead, PermClusterOperationManage, PermClusterScale, PermNodeRead, PermNodeWrite, PermNodeDrain, PermShardRead, PermShardWrite, PermShardPlan, PermShardRebalance, PermTopologyRead, PermTopologyManage,
+		PermDataRead, PermDataKeysList, PermDataHistoryRead, PermDataTxnsRead, PermDataMetadataRead, PermDataExport, PermDataWrite, PermTxnManage,
+		PermMonitoring, PermTelemetryRead, PermTelemetryQuery, PermTelemetryManage, PermAlertsRead, PermAlertsManage, PermAlertsSilence, PermNotificationsManage, PermAnalytics, PermAIAssistant, PermAlertManage, PermBackupManage,
+		PermBackupRead, PermBackupCreate, PermBackupVerify, PermBackupPolicyManage, PermBackupRetentionManage, PermRestoreRead, PermRestoreValidate, PermRestoreExecute,
 		PermAPIKeyRead, PermAPIKeyManage, PermSecurityRead, PermSecurityManage, PermAuditRead,
+		PermDataPlaneCredRead, PermDataPlaneCredManage,
 	},
 	RoleOrgAdmin: {
 		PermOrgRead, PermOrgUpdate,
 		PermProjectRead, PermProjectWrite, PermEnvRead, PermEnvWrite,
 		PermTeamRead, PermTeamWrite, PermMemberRead, PermMemberInvite, PermMemberManage,
-		PermClusterRead, PermClusterWrite, PermClusterArchive, PermClusterHealthRead, PermClusterHealthRefresh, PermClusterQuorumValidate, PermNodeRead, PermNodeWrite, PermShardRead, PermShardWrite,
-		PermDataRead, PermDataWrite, PermTxnManage,
-		PermMonitoring, PermAnalytics, PermAIAssistant, PermAlertManage, PermBackupManage,
+		PermClusterRead, PermClusterWrite, PermClusterArchive, PermClusterHealthRead, PermClusterHealthRefresh, PermClusterQuorumValidate, PermClusterDriftRead, PermClusterOperationRead, PermClusterOperationManage, PermClusterScale, PermNodeRead, PermNodeWrite, PermNodeDrain, PermShardRead, PermShardWrite, PermShardPlan, PermShardRebalance, PermTopologyRead, PermTopologyManage,
+		PermDataRead, PermDataKeysList, PermDataHistoryRead, PermDataTxnsRead, PermDataMetadataRead, PermDataExport, PermDataWrite, PermTxnManage,
+		PermMonitoring, PermTelemetryRead, PermTelemetryQuery, PermTelemetryManage, PermAlertsRead, PermAlertsManage, PermAlertsSilence, PermNotificationsManage, PermAnalytics, PermAIAssistant, PermAlertManage, PermBackupManage,
+		PermBackupRead, PermBackupCreate, PermBackupVerify, PermBackupPolicyManage, PermBackupRetentionManage, PermRestoreRead, PermRestoreValidate, PermRestoreExecute,
 		PermAPIKeyRead, PermAPIKeyManage, PermSecurityRead, PermAuditRead,
+		PermDataPlaneCredRead, PermDataPlaneCredManage,
 	},
 	RoleSecurityAdmin: {
 		PermOrgRead, PermProjectRead, PermEnvRead, PermTeamRead,
 		PermMemberRead, PermMemberInvite, PermMemberManage,
 		PermAPIKeyRead, PermAPIKeyManage, PermSecurityRead, PermSecurityManage, PermAuditRead,
-		PermMonitoring,
+		PermDataPlaneCredRead, PermDataPlaneCredManage,
+		PermBackupRead, PermBackupVerify, PermRestoreRead,
+		PermMonitoring, PermTelemetryRead, PermAlertsRead,
 	},
 	RoleInfraAdmin: {
 		PermOrgRead, PermProjectRead, PermProjectWrite, PermEnvRead, PermEnvWrite, PermTeamRead,
-		PermClusterRead, PermClusterWrite, PermClusterArchive, PermClusterHealthRead, PermClusterHealthRefresh, PermClusterQuorumValidate, PermNodeRead, PermNodeWrite, PermShardRead, PermShardWrite,
-		PermMonitoring, PermAnalytics, PermAIAssistant, PermAlertManage, PermBackupManage,
+		PermClusterRead, PermClusterWrite, PermClusterArchive, PermClusterHealthRead, PermClusterHealthRefresh, PermClusterQuorumValidate, PermClusterDriftRead, PermClusterOperationRead, PermClusterOperationManage, PermClusterScale, PermNodeRead, PermNodeWrite, PermNodeDrain, PermShardRead, PermShardWrite, PermShardPlan, PermShardRebalance, PermTopologyRead, PermTopologyManage,
+		PermDataPlaneCredRead, PermDataPlaneCredManage,
+		PermMonitoring, PermTelemetryRead, PermTelemetryQuery, PermTelemetryManage, PermAlertsRead, PermAlertsManage, PermAlertsSilence, PermNotificationsManage, PermAnalytics, PermAIAssistant, PermAlertManage, PermBackupManage,
+		PermBackupRead, PermBackupCreate, PermBackupVerify, PermBackupPolicyManage, PermBackupRetentionManage, PermRestoreRead, PermRestoreValidate, PermRestoreExecute,
 	},
 	RoleDeveloper: {
 		PermOrgRead, PermProjectRead, PermProjectWrite, PermEnvRead, PermEnvWrite, PermTeamRead,
-		PermClusterRead, PermNodeRead, PermShardRead,
-		PermClusterHealthRead, PermClusterQuorumValidate,
-		PermDataRead, PermDataWrite, PermTxnManage,
-		PermMonitoring, PermAnalytics, PermAIAssistant, PermAPIKeyRead,
+		PermClusterRead, PermNodeRead, PermShardRead, PermTopologyRead,
+		PermClusterHealthRead, PermClusterQuorumValidate, PermClusterDriftRead, PermClusterOperationRead,
+		PermDataRead, PermDataKeysList, PermDataHistoryRead, PermDataTxnsRead, PermDataMetadataRead, PermDataExport, PermDataWrite, PermTxnManage,
+		PermBackupRead,
+		PermMonitoring, PermTelemetryRead, PermTelemetryQuery, PermAlertsRead, PermAnalytics, PermAIAssistant, PermAPIKeyRead,
 	},
 	RoleOperator: {
 		PermOrgRead, PermProjectRead, PermEnvRead, PermTeamRead,
-		PermClusterRead, PermNodeRead, PermShardRead,
-		PermClusterHealthRead, PermClusterHealthRefresh, PermClusterQuorumValidate,
-		PermMonitoring, PermAnalytics, PermAIAssistant, PermAlertManage, PermBackupManage,
+		PermClusterRead, PermNodeRead, PermShardRead, PermShardPlan, PermShardRebalance, PermTopologyRead,
+		PermClusterHealthRead, PermClusterHealthRefresh, PermClusterQuorumValidate, PermClusterDriftRead, PermClusterOperationRead, PermClusterOperationManage,
+		PermMonitoring, PermTelemetryRead, PermTelemetryQuery, PermTelemetryManage, PermAlertsRead, PermAlertsManage, PermAlertsSilence, PermNotificationsManage, PermAnalytics, PermAIAssistant, PermAlertManage, PermBackupManage,
+		PermBackupRead, PermBackupCreate, PermBackupVerify, PermRestoreRead, PermRestoreValidate,
 	},
 	RoleAnalyst: {
 		PermOrgRead, PermProjectRead, PermEnvRead, PermTeamRead,
-		PermClusterRead, PermClusterHealthRead, PermClusterQuorumValidate, PermNodeRead, PermShardRead, PermDataRead,
-		PermMonitoring, PermAnalytics, PermAIAssistant,
+		PermClusterRead, PermClusterHealthRead, PermClusterQuorumValidate, PermClusterDriftRead, PermClusterOperationRead, PermNodeRead, PermShardRead, PermTopologyRead, PermDataRead, PermDataKeysList, PermDataHistoryRead, PermDataTxnsRead, PermDataMetadataRead, PermDataExport,
+		PermBackupRead, PermMonitoring, PermTelemetryRead, PermTelemetryQuery, PermAlertsRead, PermAnalytics, PermAIAssistant,
 	},
 	RoleBillingAdmin: {
 		PermOrgRead, PermOrgBilling, PermProjectRead, PermTeamRead,
 	},
 	RoleReadOnly: {
 		PermOrgRead, PermProjectRead, PermEnvRead, PermTeamRead,
-		PermClusterRead, PermClusterHealthRead, PermClusterQuorumValidate, PermNodeRead, PermShardRead, PermMonitoring,
+		PermClusterRead, PermClusterHealthRead, PermClusterQuorumValidate, PermClusterDriftRead, PermClusterOperationRead, PermNodeRead, PermShardRead, PermTopologyRead, PermBackupRead, PermRestoreRead, PermMonitoring, PermTelemetryRead, PermTelemetryQuery, PermAlertsRead,
 	},
 }
 

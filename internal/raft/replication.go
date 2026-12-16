@@ -1,5 +1,7 @@
 package raft
 
+import "kvstore/internal/hlc"
+
 func (n *Node) broadcastAppendEntries() {
 	n.mu.Lock()
 	if n.role != Leader {
@@ -77,6 +79,10 @@ func (n *Node) replicateToPeer(peerID NodeID, addr string, term uint64, self Nod
 	}
 	entriesCopy := make([]LogEntry, len(entries))
 	copy(entriesCopy, entries)
+	var hlcTS hlc.Timestamp
+	if n.clock != nil {
+		hlcTS = n.clock.Now()
+	}
 	n.mu.Unlock()
 
 	ctx, cancel := n.withContext()
@@ -88,6 +94,7 @@ func (n *Node) replicateToPeer(peerID NodeID, addr string, term uint64, self Nod
 		PrevLogTerm:  prevTerm,
 		Entries:      entriesCopy,
 		LeaderCommit: leaderCommit,
+		HLC:          hlcTS,
 	})
 	if err != nil || reply == nil {
 		// Timeout / transport error: the slot MUST be released or the peer
@@ -104,6 +111,11 @@ func (n *Node) replicateToPeer(peerID NodeID, addr string, term uint64, self Nod
 	// conflict backtrack) with a single, unskippable release.
 	defer n.clearReplicating(peerID)
 	defer n.mu.Unlock()
+	if n.clock != nil && !reply.HLC.IsZero() {
+		// Validate and fold follower HLC; reject malformed/excessive future skew without
+		// poisoning the leader clock or stalling quorum replication.
+		_, _ = n.clock.ObserveRemote(reply.HLC)
+	}
 	if reply.Term > n.currentTerm {
 		n.becomeFollowerLocked(reply.Term)
 		return
@@ -209,6 +221,12 @@ func (n *Node) HandleAppendEntries(args *AppendEntriesArgs) *AppendEntriesReply 
 	if args.Term < n.currentTerm {
 		return &AppendEntriesReply{Term: n.currentTerm, Success: false}
 	}
+	if n.clock != nil && !args.HLC.IsZero() {
+		if _, err := n.clock.ObserveRemote(args.HLC); err != nil {
+			// Reject malformed or unsafe future-skewed timestamps without mutating state.
+			return &AppendEntriesReply{Term: n.currentTerm, Success: false}
+		}
+	}
 	if args.Term > n.currentTerm {
 		n.becomeFollowerLocked(args.Term)
 	}
@@ -294,7 +312,11 @@ func (n *Node) HandleAppendEntries(args *AppendEntriesArgs) *AppendEntriesReply 
 		n.signalApply()
 	}
 
-	return &AppendEntriesReply{Term: n.currentTerm, Success: true, MatchIndex: n.lastIndexLocked()}
+	var replyHLC hlc.Timestamp
+	if n.clock != nil {
+		replyHLC = n.clock.Now()
+	}
+	return &AppendEntriesReply{Term: n.currentTerm, Success: true, MatchIndex: n.lastIndexLocked(), HLC: replyHLC}
 }
 
 func (n *Node) HandleInstallSnapshot(args *InstallSnapshotArgs) *InstallSnapshotReply {

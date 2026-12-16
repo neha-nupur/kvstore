@@ -9,6 +9,7 @@ import (
 	"net"
 	"time"
 
+	"kvstore/internal/hlc"
 	"kvstore/internal/raft"
 )
 
@@ -17,10 +18,18 @@ var ErrRemote = errors.New("transport: remote error")
 type TCPTransport struct {
 	dialTimeout time.Duration
 	tlsConfig   *tls.Config // nil => plaintext TCP, the historical default
+	clock       *hlc.Clock
 }
 
 func NewTCPTransport() *TCPTransport {
 	return &TCPTransport{dialTimeout: 2 * time.Second}
+}
+
+// WithClock attaches a Hybrid Logical Clock used to stamp outgoing client RPCs
+// (when HLC is unset) and validate/fold incoming reply HLC timestamps.
+func (t *TCPTransport) WithClock(clk *hlc.Clock) *TCPTransport {
+	t.clock = clk
+	return t
 }
 
 // WithTLS enables TLS for every outbound call this transport makes. A nil
@@ -100,12 +109,20 @@ func (t *TCPTransport) TimeoutNow(ctx context.Context, target raft.NodeID, addr 
 }
 
 func (t *TCPTransport) ClientCall(ctx context.Context, addr string, req ClientRequest) (*ClientReply, error) {
+	if req.HLC.IsZero() && t.clock != nil {
+		req.HLC = t.clock.Now()
+	}
 	reply, err := t.call(ctx, addr, Envelope{Kind: KindClientRequest, ClientRequest: &req})
 	if err != nil {
 		if reply != nil && reply.ClientReply != nil {
 			return reply.ClientReply, err
 		}
 		return nil, err
+	}
+	if reply.ClientReply != nil && !reply.ClientReply.HLC.IsZero() && t.clock != nil {
+		if _, obsErr := t.clock.ObserveRemote(reply.ClientReply.HLC); obsErr != nil {
+			return reply.ClientReply, obsErr
+		}
 	}
 	return reply.ClientReply, nil
 }

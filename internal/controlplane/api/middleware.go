@@ -277,4 +277,3 @@ func (s *Server) auditCritical(w http.ResponseWriter, r *http.Request, orgID, us
 	}
 	return true
 }
-

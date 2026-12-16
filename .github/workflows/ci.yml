@@ -1,0 +1,159 @@
+name: KVStore Enterprise CI
+
+on:
+  push:
+    branches: [development, main]
+  pull_request:
+    branches: [development, main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-race-and-postgres:
+    name: Linux Race Detector & PostgreSQL 19 Integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    services:
+      postgres:
+        image: postgres:19-alpine
+        env:
+          POSTGRES_USER: kvstore
+          POSTGRES_PASSWORD: kvstore_test_password
+          POSTGRES_DB: kvcontrol_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U kvstore -d kvcontrol_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Collect Linux & PostgreSQL environment diagnostics
+        env:
+          PGPASSWORD: kvstore_test_password
+        run: |
+          set -euo pipefail
+          mkdir -p ci-logs
+          if ! command -v psql >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq postgresql-client >/dev/null
+          fi
+          {
+            echo "=== UNAME ==="
+            uname -a
+            echo "=== GO ==="
+            go version
+            go env CGO_ENABLED CC GOOS GOARCH
+            echo "=== GCC ==="
+            gcc --version | head -n 1
+          } > ci-logs/env.txt
+          cat ci-logs/env.txt
+          psql -h localhost -p 5432 -U kvstore -d kvcontrol_test -c "SELECT version();" | tee ci-logs/postgres-version.txt
+
+      - name: Run PostgreSQL migration checks on isolated database
+        env:
+          PGPASSWORD: kvstore_test_password
+          KVCONTROL_TEST_POSTGRES_DSN: postgres://kvstore:kvstore_test_password@localhost:5432/kvcontrol_mig_test?sslmode=disable
+        run: |
+          set -euo pipefail
+          psql -h localhost -p 5432 -U kvstore -d postgres -c "DROP DATABASE IF EXISTS kvcontrol_mig_test;"
+          psql -h localhost -p 5432 -U kvstore -d postgres -c "CREATE DATABASE kvcontrol_mig_test;"
+          go test -v -count=1 ./internal/controlplane/migrations/... 2>&1 | tee ci-logs/postgres-migrations.log
+          psql -h localhost -p 5432 -U kvstore -d kvcontrol_mig_test -c "SELECT version, applied_at FROM schema_migrations ORDER BY version;" >> ci-logs/postgres-migrations.log
+
+      - name: Prepare clean runtime database and pre-initialize schema
+        env:
+          PGPASSWORD: kvstore_test_password
+          KVCONTROL_TEST_POSTGRES_DSN: postgres://kvstore:kvstore_test_password@localhost:5432/kvcontrol_test?sslmode=disable
+        run: |
+          set -euo pipefail
+          psql -h localhost -p 5432 -U kvstore -d postgres -c "DROP DATABASE IF EXISTS kvcontrol_test;"
+          psql -h localhost -p 5432 -U kvstore -d postgres -c "CREATE DATABASE kvcontrol_test;"
+          go test -count=1 ./internal/controlplane/migrations/... -run TestMigrationsPostgresIfConfigured
+
+      - name: Run go vet
+        run: |
+          set -euo pipefail
+          go vet ./... 2>&1 | tee ci-logs/go-vet.log
+
+      - name: Run full Go suite with -race and live PostgreSQL 19
+        env:
+          CGO_ENABLED: "1"
+          KVCONTROL_TEST_POSTGRES_DSN: postgres://kvstore:kvstore_test_password@localhost:5432/kvcontrol_test?sslmode=disable
+        run: |
+          set -o pipefail
+          go test -race -count=1 ./... 2>&1 | tee ci-logs/go-test-linux-race.log
+          rc=$?
+          echo "go test -race -count=1 ./... exited with code $rc" | tee -a ci-logs/go-test-linux-race.log
+          exit "$rc"
+
+      - name: Upload Linux race & PostgreSQL diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-race-postgres-diagnostics
+          path: ci-logs/
+          retention-days: 14
+          if-no-files-found: warn
+
+  windows-build-and-test:
+    name: Windows Local Dev Parity (Go + Frontend)
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run Go tests (SQLite, Data Plane & Fault Suite)
+        run: go test -count=1 ./...
+
+      - name: Build all binaries into temporary directory
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP "kvstore-build"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          go build -o (Join-Path $out "kvnode.exe") ./cmd/kvnode
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go build -o (Join-Path $out "kvgateway.exe") ./cmd/kvgateway
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go build -o (Join-Path $out "kvcontrol.exe") ./cmd/kvcontrol
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go build -o (Join-Path $out "kvctl.exe") ./cmd/kvctl
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Frontend typecheck & build
+        working-directory: web
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build

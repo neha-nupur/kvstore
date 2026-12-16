@@ -6,7 +6,10 @@ import (
 	"log"
 	"math/rand"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"kvstore/internal/hlc"
 )
 
 type Role uint8
@@ -31,10 +34,10 @@ func (r Role) String() string {
 }
 
 var (
-	ErrNotLeader        = errors.New("raft: not leader")
-	ErrStopped          = errors.New("raft: node stopped")
-	ErrProposalTimeout  = errors.New("raft: proposal timed out")
-	ErrProposalDropped  = errors.New("raft: proposal dropped due to leadership change")
+	ErrNotLeader          = errors.New("raft: not leader")
+	ErrStopped            = errors.New("raft: node stopped")
+	ErrProposalTimeout    = errors.New("raft: proposal timed out")
+	ErrProposalDropped    = errors.New("raft: proposal dropped due to leadership change")
 	ErrJointInProgress    = errors.New("raft: a joint consensus change is already in progress")
 	ErrNotVoter           = errors.New("raft: node is not part of the current configuration")
 	ErrNotLearner         = errors.New("raft: node is not a learner in the current configuration")
@@ -54,6 +57,7 @@ type Options struct {
 	MaxEntriesPerAppend int
 	ProposalTimeout     time.Duration
 	Logger              *log.Logger
+	Clock               *hlc.Clock
 }
 
 func (o *Options) setDefaults() {
@@ -145,11 +149,20 @@ type Node struct {
 	// saves, snapshot saves) since process start; surfaced via Status.
 	walFailures uint64
 
+	// Lock-free operational counters exposed via StatusSnapshot for telemetry.
+	electionsStarted  atomic.Uint64
+	leaderChanges     atomic.Uint64
+	snapshotsTaken    atomic.Uint64
+	lastSnapshotMs    atomic.Uint64
+	lastSnapshotBytes atomic.Uint64
+
 	pending map[uint64]*pendingProposal
 
 	storage   *Storage
 	fsm       StateMachine
 	transport Transport
+	clock     *hlc.Clock
+	applyMu   sync.Mutex // serialized around FSM apply+lastApplied & consistent snapshot capture; acquire before mu
 
 	applyNotify chan struct{}
 	stopCh      chan struct{}
@@ -159,6 +172,14 @@ type Node struct {
 	logger *log.Logger
 
 	leaderChangeHooks []func(isLeader bool)
+}
+
+// SetClock attaches an optional Hybrid Logical Clock used for propagating
+// causal timestamps across AppendEntries RPCs.
+func (n *Node) SetClock(clk *hlc.Clock) {
+	n.mu.Lock()
+	n.clock = clk
+	n.mu.Unlock()
 }
 
 func NewNode(opts Options, storage *Storage, fsm StateMachine, transport Transport, initialConfig Configuration) (*Node, error) {
@@ -173,6 +194,7 @@ func NewNode(opts Options, storage *Storage, fsm StateMachine, transport Transpo
 		storage:     storage,
 		fsm:         fsm,
 		transport:   transport,
+		clock:       opts.Clock,
 		nextIndex:   make(map[NodeID]uint64),
 		matchIndex:  make(map[NodeID]uint64),
 		replicating: make(map[NodeID]bool),
@@ -369,6 +391,7 @@ func (n *Node) becomeFollowerLocked(term uint64) {
 	n.firstIndexOfTerm = 0
 	n.persistHardStateLocked()
 	if wasLeader {
+		n.leaderChanges.Add(1)
 		n.notifyLeaderChange(false)
 	}
 }

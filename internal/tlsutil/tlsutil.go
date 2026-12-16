@@ -18,10 +18,12 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"math/big"
 	"net"
 	"os"
+	"strings"
 	"time"
 )
 
@@ -85,6 +87,89 @@ func ClientTLSConfig(cfg Config) (*tls.Config, error) {
 			return nil, fmt.Errorf("tlsutil: loading server CA pool: %w", err)
 		}
 		tlsCfg.RootCAs = pool
+	}
+	return tlsCfg, nil
+}
+
+// HTTPSOptions configures strict HTTPS TLS listener settings for control plane
+// and gateway HTTP servers. Unlike ServerTLSConfig, it never falls back to
+// generating self-signed certificates when explicit CertFile/KeyFile are required.
+type HTTPSOptions struct {
+	CertFile     string
+	KeyFile      string
+	ClientCAFile string
+	MinVersion   string // "1.2" (default, allows TLS 1.3 negotiation) or "1.3"
+}
+
+// ValidateCertKeyPair loads CertFile and KeyFile and verifies that at least one
+// leaf certificate is present and currently within its validity window.
+func ValidateCertKeyPair(certFile, keyFile string) (tls.Certificate, error) {
+	cf := strings.TrimSpace(certFile)
+	kf := strings.TrimSpace(keyFile)
+	if cf == "" || kf == "" {
+		return tls.Certificate{}, errors.New("tlsutil: both TLS certificate and private key paths are required")
+	}
+	cert, err := tls.LoadX509KeyPair(cf, kf)
+	if err != nil {
+		return tls.Certificate{}, fmt.Errorf("tlsutil: loading TLS keypair: %w", err)
+	}
+	if len(cert.Certificate) == 0 {
+		return tls.Certificate{}, errors.New("tlsutil: certificate chain is empty")
+	}
+	leaf, err := x509.ParseCertificate(cert.Certificate[0])
+	if err != nil {
+		return tls.Certificate{}, fmt.Errorf("tlsutil: parsing leaf certificate: %w", err)
+	}
+	now := time.Now().UTC()
+	if now.Before(leaf.NotBefore) {
+		return tls.Certificate{}, fmt.Errorf("tlsutil: certificate is not yet valid (notBefore=%s)", leaf.NotBefore.Format(time.RFC3339))
+	}
+	if now.After(leaf.NotAfter) {
+		return tls.Certificate{}, fmt.Errorf("tlsutil: certificate expired at %s", leaf.NotAfter.Format(time.RFC3339))
+	}
+	return cert, nil
+}
+
+// BuildHTTPSServerTLSConfig builds a hardened server tls.Config (TLS 1.2 minimum,
+// preferring TLS 1.3 via Go standard negotiation and optional TLS 1.3 floor) with
+// strict certificate/key validation and optional client CA mTLS enforcement.
+func BuildHTTPSServerTLSConfig(opts HTTPSOptions) (*tls.Config, error) {
+	cert, err := ValidateCertKeyPair(opts.CertFile, opts.KeyFile)
+	if err != nil {
+		return nil, err
+	}
+	var minVer uint16 = tls.VersionTLS12
+	switch strings.TrimSpace(opts.MinVersion) {
+	case "", "1.2", "tls1.2", "TLS1.2":
+		minVer = tls.VersionTLS12
+	case "1.3", "tls1.3", "TLS1.3":
+		minVer = tls.VersionTLS13
+	default:
+		return nil, fmt.Errorf("tlsutil: unsupported TLS min version %q (want 1.2 or 1.3)", opts.MinVersion)
+	}
+	tlsCfg := &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   minVer,
+		CipherSuites: []uint16{
+			tls.TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+			tls.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
+			tls.TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+			tls.TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
+			tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+			tls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
+		},
+		CurvePreferences: []tls.CurveID{
+			tls.X25519,
+			tls.CurveP256,
+		},
+	}
+	if ca := strings.TrimSpace(opts.ClientCAFile); ca != "" {
+		pool, err := loadCAPool(ca)
+		if err != nil {
+			return nil, fmt.Errorf("tlsutil: loading client CA pool: %w", err)
+		}
+		tlsCfg.ClientCAs = pool
+		tlsCfg.ClientAuth = tls.RequireAndVerifyClientCert
 	}
 	return tlsCfg, nil
 }

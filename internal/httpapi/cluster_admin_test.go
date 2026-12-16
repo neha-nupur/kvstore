@@ -3,6 +3,7 @@ package httpapi
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 	"kvstore/internal/metrics"
 	"kvstore/internal/raft"
 	"kvstore/internal/storage"
+	"kvstore/internal/tlsutil"
 	"kvstore/internal/transport"
 )
 
@@ -30,6 +32,7 @@ type multiNodeHarness struct {
 	httpSrvs  map[raft.NodeID]*Server
 	addrs     map[raft.NodeID]string
 	httpBases map[raft.NodeID]string
+	peerHTTP  map[uint64]string
 }
 
 func newMultiNodeHarness(t *testing.T, count int, secret string) *multiNodeHarness {
@@ -44,6 +47,7 @@ func newMultiNodeHarness(t *testing.T, count int, secret string) *multiNodeHarne
 		httpSrvs:  make(map[raft.NodeID]*Server),
 		addrs:     make(map[raft.NodeID]string),
 		httpBases: make(map[raft.NodeID]string),
+		peerHTTP:  make(map[uint64]string),
 	}
 
 	// Pre-bind TCP listeners? transport.NewServer binds on Start(), so we can
@@ -118,6 +122,7 @@ func newMultiNodeHarness(t *testing.T, count int, secret string) *multiNodeHarne
 			KV:          kv,
 			Metrics:     reg,
 			SelfID:      uint64(p.id),
+			PeerHTTP:    h.peerHTTP,
 			AdminSecret: secret,
 		})
 		if err := httpSrv.Start(); err != nil {
@@ -181,6 +186,7 @@ func (h *multiNodeHarness) startJoinNode(id raft.NodeID) {
 		KV:          kv,
 		Metrics:     reg,
 		SelfID:      uint64(id),
+		PeerHTTP:    h.peerHTTP,
 		AdminSecret: h.secret,
 	})
 	if err := httpSrv.Start(); err != nil {
@@ -194,6 +200,25 @@ func (h *multiNodeHarness) startJoinNode(id raft.NodeID) {
 	h.httpSrvs[id] = httpSrv
 	h.addrs[id] = tcpAddr
 	h.httpBases[id] = "http://" + httpSrv.Addr()
+}
+
+func (h *multiNodeHarness) stopNode(id raft.NodeID) {
+	if srv, ok := h.httpSrvs[id]; ok {
+		_ = srv.Stop()
+		delete(h.httpSrvs, id)
+	}
+	if srv, ok := h.tcpSrvs[id]; ok {
+		_ = srv.Stop()
+		delete(h.tcpSrvs, id)
+	}
+	if n, ok := h.nodes[id]; ok {
+		n.Stop()
+		delete(h.nodes, id)
+	}
+	if st, ok := h.storages[id]; ok {
+		_ = st.Close()
+		delete(h.storages, id)
+	}
 }
 
 func (h *multiNodeHarness) shutdown() {
@@ -356,6 +381,9 @@ func TestStructuredStatusMembership(t *testing.T) {
 	if st.Membership.Joint {
 		t.Fatal("expected Joint=false")
 	}
+	if len(st.ReplicationProgress) != 1 || st.ReplicationProgress[0].NodeID != 1 || st.ReplicationProgress[0].Role != "voter" || st.ReplicationProgress[0].MatchIndex != st.LastLogIdx || st.ReplicationProgress[0].Lag != 0 {
+		t.Fatalf("unexpected leader replication_progress: %+v", st.ReplicationProgress)
+	}
 }
 
 func TestClusterAdminLifecycleAddPromoteTransferDrainRemove(t *testing.T) {
@@ -380,6 +408,18 @@ func TestClusterAdminLifecycleAddPromoteTransferDrainRemove(t *testing.T) {
 	if h.nodes[4].IsLeader() {
 		t.Fatal("join-mode node 4 elected itself leader with empty voter config")
 	}
+	// Empty-membership join node must not expose leader replication_progress.
+	respJoinSt, bodyJoinSt := httpGet(t, h.httpBases[4]+"/api/v1/status")
+	if respJoinSt.StatusCode != http.StatusOK {
+		t.Fatalf("join status: %d", respJoinSt.StatusCode)
+	}
+	var joinSt nodeStatusJSON
+	if err := json.Unmarshal(bodyJoinSt, &joinSt); err != nil {
+		t.Fatalf("decode join status: %v", err)
+	}
+	if len(joinSt.ReplicationProgress) != 0 || len(joinSt.Membership.Voters) != 0 || len(joinSt.Membership.Learners) != 0 {
+		t.Fatalf("unexpected join-mode status: %+v", joinSt)
+	}
 
 	// 1. Add node 4 as learner.
 	addBody := fmt.Sprintf(`{"node_id":4,"addr":%q}`, h.addrs[4])
@@ -394,7 +434,7 @@ func TestClusterAdminLifecycleAddPromoteTransferDrainRemove(t *testing.T) {
 		t.Fatalf("duplicate learner add: status=%d, want 409", respDup.StatusCode)
 	}
 
-	// Verify /api/v1/status shows node 4 as learner.
+	// Verify /api/v1/status shows node 4 as learner and reports per-member replication_progress on leader only.
 	respSt, bodySt := httpGet(t, leaderBase+"/api/v1/status")
 	if respSt.StatusCode != http.StatusOK {
 		t.Fatalf("get status: %d", respSt.StatusCode)
@@ -405,6 +445,39 @@ func TestClusterAdminLifecycleAddPromoteTransferDrainRemove(t *testing.T) {
 	}
 	if len(st.Membership.Learners) != 1 || st.Membership.Learners[0].NodeID != 4 {
 		t.Fatalf("expected learner 4 in status, got %+v", st.Membership.Learners)
+	}
+	if len(st.ReplicationProgress) != 4 {
+		t.Fatalf("expected 4 replication_progress entries on leader, got %+v", st.ReplicationProgress)
+	}
+	var sawLearnerProg bool
+	for _, rp := range st.ReplicationProgress {
+		if rp.NodeID == 4 {
+			sawLearnerProg = true
+			if rp.Role != "learner" {
+				t.Fatalf("expected node 4 progress role=learner, got %+v", rp)
+			}
+		} else if rp.Role != "voter" {
+			t.Fatalf("expected voter progress role, got %+v", rp)
+		}
+	}
+	if !sawLearnerProg {
+		t.Fatal("missing node 4 in leader replication_progress")
+	}
+	// Follower status must NOT expose stale or leader replication_progress.
+	var followerID raft.NodeID
+	for id := range h.nodes {
+		if id != leaderID && id != 4 {
+			followerID = id
+			break
+		}
+	}
+	_, followerBody := httpGet(t, h.httpBases[followerID]+"/api/v1/status")
+	var followerSt nodeStatusJSON
+	if err := json.Unmarshal(followerBody, &followerSt); err != nil {
+		t.Fatalf("decode follower status: %v", err)
+	}
+	if len(followerSt.ReplicationProgress) != 0 {
+		t.Fatalf("follower must not expose replication_progress, got %+v", followerSt.ReplicationProgress)
 	}
 
 	// 2. Promote learner 4 to voter (retry briefly while replication catches up).
@@ -443,21 +516,47 @@ func TestClusterAdminLifecycleAddPromoteTransferDrainRemove(t *testing.T) {
 		t.Fatal("expected node 4 to be leader after transfer")
 	}
 
-	// 4. Drain node 4 (which is now leader) -> must transfer leadership away safely.
+	// Verify replication_progress moved with leadership: old leader omits it, new leader 4 reports it.
+	_, oldLeaderBody := httpGet(t, leaderBase+"/api/v1/status")
+	var oldLeaderSt nodeStatusJSON
+	if err := json.Unmarshal(oldLeaderBody, &oldLeaderSt); err != nil {
+		t.Fatalf("decode old leader status: %v", err)
+	}
+	if len(oldLeaderSt.ReplicationProgress) != 0 {
+		t.Fatalf("stepped-down leader must not expose stale replication_progress, got %+v", oldLeaderSt.ReplicationProgress)
+	}
+	_, newLeaderStatusBody := httpGet(t, h.httpBases[4]+"/api/v1/status")
+	var newLeaderSt nodeStatusJSON
+	if err := json.Unmarshal(newLeaderStatusBody, &newLeaderSt); err != nil {
+		t.Fatalf("decode new leader status: %v", err)
+	}
+	if len(newLeaderSt.ReplicationProgress) != 4 {
+		t.Fatalf("expected new leader 4 to expose 4 replication_progress entries, got %+v", newLeaderSt.ReplicationProgress)
+	}
+
+	// 4. Drain node 4 (which is now leader) without PeerHTTP configured -> must transfer leadership,
+	// verify the actual new leader, and truthfully report pending removal with a next_step.
 	respD, bodyD := doSignedAdmin(t, h.httpBases[4], secret, http.MethodPost, "/api/v1/cluster/members/4/drain", `{}`, time.Now(), "drain-4")
 	if respD.StatusCode != http.StatusOK {
 		t.Fatalf("drain leader 4: status=%d body=%s", respD.StatusCode, bodyD)
 	}
 	var drainRes struct {
-		LeadershipTransferred bool   `json:"leadership_transferred"`
-		NewLeader             uint64 `json:"new_leader"`
-		Removed               bool   `json:"removed"`
+		OperationID            string `json:"operation_id"`
+		LeadershipTransferred  bool   `json:"leadership_transferred"`
+		NewLeader              uint64 `json:"new_leader"`
+		Removed                bool   `json:"removed"`
+		RequiresReconciliation bool   `json:"requires_reconciliation"`
+		Status                 string `json:"status"`
+		NextStep               string `json:"next_step"`
 	}
 	if err := json.Unmarshal(bodyD, &drainRes); err != nil {
 		t.Fatalf("decode drain response: %v", err)
 	}
-	if !drainRes.LeadershipTransferred || drainRes.NewLeader == 0 || drainRes.NewLeader == 4 || drainRes.Removed {
+	if drainRes.OperationID == "" || !drainRes.LeadershipTransferred || drainRes.NewLeader == 0 || drainRes.NewLeader == 4 || drainRes.Removed || !drainRes.RequiresReconciliation || drainRes.Status != "leadership_transferred_pending_removal" || drainRes.NextStep == "" {
 		t.Fatalf("unexpected drain leader result: %+v", drainRes)
+	}
+	if !h.nodes[raft.NodeID(drainRes.NewLeader)].IsLeader() {
+		t.Fatalf("reported new_leader %d is not actually leader", drainRes.NewLeader)
 	}
 
 	// 5. Remove node 4 from the new leader.
@@ -480,6 +579,392 @@ func TestClusterAdminLifecycleAddPromoteTransferDrainRemove(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestClusterAdminLearnerDrainAndPeerLeaderDrain(t *testing.T) {
+	const secret = "peer-drain-secret"
+	h := newMultiNodeHarness(t, 3, secret)
+	defer h.shutdown()
+
+	// Wire PeerHTTP across all nodes so leader drain can verify the new leader
+	// and execute authenticated removal through it.
+	for id, base := range h.httpBases {
+		h.peerHTTP[uint64(id)] = strings.TrimPrefix(base, "http://")
+	}
+
+	leaderID := h.waitLeader(4 * time.Second)
+	leaderBase := h.httpBases[leaderID]
+
+	// 1. Add node 4 as a learner and drain it directly -> must wait for finalized removal.
+	h.startJoinNode(4)
+	h.peerHTTP[4] = strings.TrimPrefix(h.httpBases[4], "http://")
+
+	addBody := fmt.Sprintf(`{"node_id":4,"addr":%q}`, h.addrs[4])
+	respAdd, bodyAdd := doSignedAdmin(t, leaderBase, secret, http.MethodPost, "/api/v1/cluster/members/learners", addBody, time.Now(), "add-l4")
+	if respAdd.StatusCode != http.StatusOK {
+		t.Fatalf("add learner 4: status=%d body=%s", respAdd.StatusCode, bodyAdd)
+	}
+
+	respDrainLearner, bodyDrainLearner := doSignedAdmin(t, leaderBase, secret, http.MethodPost, "/api/v1/cluster/members/4/drain", `{}`, time.Now(), "drain-l4")
+	if respDrainLearner.StatusCode != http.StatusOK {
+		t.Fatalf("drain learner 4: status=%d body=%s", respDrainLearner.StatusCode, bodyDrainLearner)
+	}
+	var learnerDrainRes struct {
+		OK                    bool            `json:"ok"`
+		LeadershipTransferred bool            `json:"leadership_transferred"`
+		Removed               bool            `json:"removed"`
+		Status                string          `json:"status"`
+		Membership            *membershipJSON `json:"membership"`
+	}
+	if err := json.Unmarshal(bodyDrainLearner, &learnerDrainRes); err != nil {
+		t.Fatalf("decode learner drain: %v", err)
+	}
+	if !learnerDrainRes.OK || learnerDrainRes.LeadershipTransferred || !learnerDrainRes.Removed || learnerDrainRes.Status != "removed" {
+		t.Fatalf("unexpected learner drain result: %+v", learnerDrainRes)
+	}
+	if h.nodes[leaderID].StatusSnapshot().Config.IsMember(4) || membershipContainsNode(learnerDrainRes.Membership, 4) {
+		t.Fatalf("node 4 still present after learner drain: %+v", learnerDrainRes.Membership)
+	}
+
+	// 2. Drain the active leader with PeerHTTP configured -> transfers leadership,
+	// verifies the new leader, and removes the old leader via the new leader.
+	respLeaderDrain, bodyLeaderDrain := doSignedAdmin(t, leaderBase, secret, http.MethodPost, fmt.Sprintf("/api/v1/cluster/members/%d/drain", leaderID), `{}`, time.Now(), "drain-leader-auto")
+	if respLeaderDrain.StatusCode != http.StatusOK {
+		t.Fatalf("drain leader %d with PeerHTTP: status=%d body=%s", leaderID, respLeaderDrain.StatusCode, bodyLeaderDrain)
+	}
+	var leaderDrainRes struct {
+		OK                    bool            `json:"ok"`
+		LeadershipTransferred bool            `json:"leadership_transferred"`
+		NewLeader             uint64          `json:"new_leader"`
+		Removed               bool            `json:"removed"`
+		Status                string          `json:"status"`
+		Membership            *membershipJSON `json:"membership"`
+	}
+	if err := json.Unmarshal(bodyLeaderDrain, &leaderDrainRes); err != nil {
+		t.Fatalf("decode leader drain: %v", err)
+	}
+	if !leaderDrainRes.OK || !leaderDrainRes.LeadershipTransferred || leaderDrainRes.NewLeader == 0 || leaderDrainRes.NewLeader == uint64(leaderID) {
+		t.Fatalf("unexpected leader drain transfer fields: %+v", leaderDrainRes)
+	}
+	if !leaderDrainRes.Removed || leaderDrainRes.Status != "removed" {
+		t.Fatalf("expected PeerHTTP leader drain to complete removal, got %+v", leaderDrainRes)
+	}
+	if membershipContainsNode(leaderDrainRes.Membership, leaderID) || len(leaderDrainRes.Membership.Voters) != 2 {
+		t.Fatalf("expected old leader %d removed from 2 remaining voters, got %+v", leaderID, leaderDrainRes.Membership)
+	}
+	if h.nodes[raft.NodeID(leaderDrainRes.NewLeader)].StatusSnapshot().Config.IsMember(leaderID) {
+		t.Fatalf("new leader %d still reports old leader %d as member", leaderDrainRes.NewLeader, leaderID)
+	}
+}
+
+func TestHTTPServerTLSAndLoopbackCompatibility(t *testing.T) {
+	// 1. Server.Start() fails clearly if TLSConfig has no certificate.
+	badSrv := NewServer(Config{
+		Listen:      "127.0.0.1:0",
+		AdminSecret: "tls-secret",
+		TLSConfig:   &tls.Config{MinVersion: tls.VersionTLS12},
+	})
+	if err := badSrv.Start(); err == nil {
+		_ = badSrv.Stop()
+		t.Fatal("expected Start() to fail when TLSConfig has no certificates")
+	}
+
+	// 2. Valid TLSConfig serves HTTPS and populates r.TLS so non-loopback
+	// authenticated requests are permitted over TLS, while plaintext HTTP is rejected.
+	dir := t.TempDir()
+	st, err := raft.OpenStorage(dir)
+	if err != nil {
+		t.Fatalf("OpenStorage: %v", err)
+	}
+	defer st.Close()
+	clock := hlc.NewClock(1, int64(500*time.Millisecond))
+	eng := storage.NewEngine(clock)
+	node, err := raft.NewNode(raft.Options{
+		ID:                 1,
+		Addr:               "127.0.0.1:0",
+		ElectionTimeoutMin: 50 * time.Millisecond,
+		ElectionTimeoutMax: 100 * time.Millisecond,
+		HeartbeatInterval:  15 * time.Millisecond,
+	}, st, eng, transport.NewTCPTransport(), raft.NewConfiguration(map[raft.NodeID]string{1: "127.0.0.1:0"}))
+	if err != nil {
+		t.Fatalf("NewNode: %v", err)
+	}
+	eng.SetNode(node)
+	node.Start()
+	defer node.Stop()
+
+	srvTLS, err := tlsutil.ServerTLSConfig(tlsutil.Config{})
+	if err != nil {
+		t.Fatalf("ServerTLSConfig: %v", err)
+	}
+	cliTLS, err := tlsutil.ClientTLSConfig(tlsutil.Config{InsecureSkip: true})
+	if err != nil {
+		t.Fatalf("ClientTLSConfig: %v", err)
+	}
+
+	httpSrv := NewServer(Config{
+		Listen:      "127.0.0.1:0",
+		Node:        node,
+		Engine:      eng,
+		SelfID:      1,
+		AdminSecret: "tls-secret",
+		TLSConfig:   srvTLS,
+	})
+	if err := httpSrv.Start(); err != nil {
+		t.Fatalf("TLS httpSrv.Start: %v", err)
+	}
+	defer httpSrv.Stop()
+
+	httpsClient := &http.Client{
+		Timeout:   2 * time.Second,
+		Transport: &http.Transport{TLSClientConfig: cliTLS},
+	}
+	resp, err := httpsClient.Get("https://" + httpSrv.Addr() + "/api/v1/status")
+	if err != nil {
+		t.Fatalf("HTTPS GET /api/v1/status: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("HTTPS status=%d, want 200", resp.StatusCode)
+	}
+
+	// Signed admin request over HTTPS succeeds (returns 409 for self-transfer, not 401/403).
+	req, _ := http.NewRequest(http.MethodPost, "https://"+httpSrv.Addr()+"/api/v1/cluster/leadership/transfer", strings.NewReader(`{"target":1}`))
+	req.Header.Set("Content-Type", "application/json")
+	_ = SignAdminRequest(req, "tls-secret", []byte(`{"target":1}`), time.Now(), "tls-nonce-1")
+	adminResp, err := httpsClient.Do(req)
+	if err != nil {
+		t.Fatalf("HTTPS signed admin request: %v", err)
+	}
+	adminResp.Body.Close()
+	if adminResp.StatusCode != http.StatusConflict {
+		t.Fatalf("HTTPS signed admin status=%d, want 409 (auth accepted, self-transfer rejected)", adminResp.StatusCode)
+	}
+
+	// Non-loopback RemoteAddr WITH r.TLS != nil passes transport guard.
+	rec := httptest.NewRecorder()
+	nonLoopTLSReq := httptest.NewRequest(http.MethodPost, "/api/v1/cluster/leadership/transfer", strings.NewReader(`{"target":1}`))
+	nonLoopTLSReq.RemoteAddr = "203.0.113.10:54321"
+	nonLoopTLSReq.TLS = &tls.ConnectionState{Version: tls.VersionTLS13}
+	_ = SignAdminRequest(nonLoopTLSReq, "tls-secret", []byte(`{"target":1}`), time.Now(), "tls-nonce-2")
+	httpSrv.requireAdminAuth(httpSrv.handleClusterAdmin)(rec, nonLoopTLSReq)
+	if rec.Code == http.StatusForbidden || rec.Code == http.StatusUnauthorized {
+		t.Fatalf("expected non-loopback TLS request to pass auth/TLS guard, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// Plaintext HTTP against the TLS listener is rejected (Go's HTTP/TLS server
+	// either fails the connection or returns 400 Bad Request).
+	plainClient := &http.Client{Timeout: time.Second}
+	if plainResp, err := plainClient.Get("http://" + httpSrv.Addr() + "/api/v1/status"); err == nil {
+		plainResp.Body.Close()
+		if plainResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected plaintext HTTP request against TLS listener to fail or return 400, got %d", plainResp.StatusCode)
+		}
+	}
+}
+
+func TestClusterAdminDrainTimeoutIsolationAndRanking(t *testing.T) {
+	const secret = "drain-isolation-secret"
+	// Use a 4-node cluster so when 1 follower is down, the remaining 2 healthy
+	// voters still retain majority quorum (2/3) to commit leader removal.
+	h := newMultiNodeHarness(t, 4, secret)
+	defer h.shutdown()
+
+	leaderID := h.waitLeader(4 * time.Second)
+	var followers []raft.NodeID
+	for id := range h.nodes {
+		if id != leaderID {
+			followers = append(followers, id)
+		}
+	}
+	// Stop one follower so it is unreachable, while keeping remaining followers healthy.
+	downID := followers[0]
+	h.stopNode(downID)
+
+	// Write a few entries so healthy followers catch up and downID falls behind.
+	ctxPut, cancelPut := context.WithTimeout(context.Background(), 3*time.Second)
+	err := client.New([]string{h.addrs[leaderID]}).Put(ctxPut, "isolation-key", []byte("val"))
+	cancelPut()
+	if err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	time.Sleep(150 * time.Millisecond)
+
+	// Wire PeerHTTP for all 4 (downID is dead on HTTP too).
+	for id, base := range h.httpBases {
+		h.peerHTTP[uint64(id)] = strings.TrimPrefix(base, "http://")
+	}
+
+	st := h.nodes[leaderID].StatusSnapshot()
+	order, err := h.httpSrvs[leaderID].drainCandidateOrder(context.Background(), st, leaderID, 0)
+	if err != nil {
+		t.Fatalf("drainCandidateOrder: %v", err)
+	}
+	for _, id := range order {
+		if id == downID {
+			t.Fatalf("expected unreachable follower %d excluded when healthy followers exist, got %v", downID, order)
+		}
+	}
+
+	// Verify candidateAttemptContext isolates per-candidate budgets without exhausting overall deadline.
+	parent, parentCancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer parentCancel()
+	c1, c1Cancel := candidateAttemptContext(parent, 2)
+	defer c1Cancel()
+	d1, ok1 := c1.Deadline()
+	dParent, _ := parent.Deadline()
+	if !ok1 || !d1.Before(dParent) {
+		t.Fatalf("expected first candidate deadline (%v) strictly before parent deadline (%v)", d1, dParent)
+	}
+
+	// Draining leader transfers cleanly to a healthy follower and removes leaderID without hanging on downID.
+	respD, bodyD := doSignedAdmin(t, h.httpBases[leaderID], secret, http.MethodPost, fmt.Sprintf("/api/v1/cluster/members/%d/drain", leaderID), `{}`, time.Now(), "drain-iso")
+	if respD.StatusCode != http.StatusOK {
+		t.Fatalf("drain leader with one unreachable follower: status=%d body=%s", respD.StatusCode, bodyD)
+	}
+	var drainRes struct {
+		NewLeader uint64 `json:"new_leader"`
+		Removed   bool   `json:"removed"`
+		Status    string `json:"status"`
+	}
+	if err := json.Unmarshal(bodyD, &drainRes); err != nil {
+		t.Fatalf("decode drain response: %v", err)
+	}
+	if drainRes.NewLeader == 0 || drainRes.NewLeader == uint64(leaderID) || drainRes.NewLeader == uint64(downID) || !drainRes.Removed || drainRes.Status != "removed" {
+		t.Fatalf("expected drain to move leadership to healthy follower and remove %d, got %+v", leaderID, drainRes)
+	}
+
+	// Overall expired deadline fails cleanly on subsequent drain attempt.
+	expiredCtx, expiredCancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer expiredCancel()
+	reqExp, _ := http.NewRequestWithContext(expiredCtx, http.MethodPost, h.httpBases[raft.NodeID(drainRes.NewLeader)]+fmt.Sprintf("/api/v1/cluster/members/%d/drain", drainRes.NewLeader), strings.NewReader(`{}`))
+	_ = SignAdminRequest(reqExp, secret, []byte(`{}`), time.Now(), "exp-drain")
+	if _, err := http.DefaultClient.Do(reqExp); err == nil {
+		t.Fatal("expected expired context request to fail")
+	}
+}
+
+func TestClusterAdminPeerRedirectBlocked(t *testing.T) {
+	trapHit := false
+	var trapSig string
+	trapSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		trapHit = true
+		trapSig = r.Header.Get(headerAdminSignature)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer trapSrv.Close()
+
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, trapSrv.URL+"/steal", http.StatusTemporaryRedirect)
+	}))
+	defer redirSrv.Close()
+
+	srv := NewServer(Config{
+		Listen:      "127.0.0.1:0",
+		AdminSecret: "redir-secret",
+		// Intentionally pass a client WITHOUT CheckRedirect to prove internal wrapper disables redirects.
+		HTTPClient: &http.Client{Timeout: 2 * time.Second},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	if _, err := fetchPeerStatusContext(ctx, srv.cfg.HTTPClient, redirSrv.URL, false); err == nil {
+		t.Fatal("expected fetchPeerStatusContext to reject redirect")
+	}
+	if _, err := srv.removeDrainedLeaderViaPeer(ctx, 2, redirSrv.URL, 1); err == nil {
+		t.Fatal("expected removeDrainedLeaderViaPeer to reject redirect")
+	}
+	if trapHit || trapSig != "" {
+		t.Fatalf("redirect forwarded request/signature to third-party host (hit=%v sig=%q)", trapHit, trapSig)
+	}
+}
+
+func TestClusterAdminNewLeaderVerificationChecks(t *testing.T) {
+	tc := bootTestCluster(t, false)
+	defer tc.shutdown()
+
+	// Add node 2 as learner and node 3 as voter in local Raft config via direct status check mock?
+	// Use a unit Raft node with Voters={1,2} and Learners={3} so verifyNewLeader tests real config rules.
+	dir := t.TempDir()
+	st, err := raft.OpenStorage(dir)
+	if err != nil {
+		t.Fatalf("OpenStorage: %v", err)
+	}
+	defer st.Close()
+	eng := storage.NewEngine(hlc.NewClock(1, int64(500*time.Millisecond)))
+	cfg := raft.Configuration{
+		Voters:   map[raft.NodeID]string{1: "127.0.0.1:9001", 2: "127.0.0.1:9002"},
+		Learners: map[raft.NodeID]string{3: "127.0.0.1:9003"},
+	}
+	node, err := raft.NewNode(raft.Options{ID: 1}, st, eng, transport.NewTCPTransport(), cfg)
+	if err != nil {
+		t.Fatalf("NewNode: %v", err)
+	}
+	eng.SetNode(node)
+
+	// Helper to run verifyNewLeader with a mock peer response for a given node ID.
+	runVerify := func(peerID uint64, payload nodeStatusJSON) bool {
+		mockPeer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeJSON(w, http.StatusOK, payload)
+		}))
+		defer mockPeer.Close()
+
+		srv := NewServer(Config{
+			Listen:      "127.0.0.1:0",
+			Node:        node,
+			Engine:      eng,
+			SelfID:      1,
+			AdminSecret: "sec",
+			PeerHTTP:    map[uint64]string{peerID: mockPeer.URL},
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+		defer cancel()
+		_, _, ok := srv.verifyNewLeader(ctx, 1, 1, 1)
+		return ok
+	}
+
+	// 1. Learner (node 3) reporting leader must be rejected.
+	if runVerify(3, nodeStatusJSON{
+		NodeID: 3, Role: "leader", Term: 2, CommitIndex: 1,
+		Membership: &membershipJSON{
+			Voters:   []membershipMemberJSON{{NodeID: 1, Role: "voter"}, {NodeID: 2, Role: "voter"}},
+			Learners: []membershipMemberJSON{{NodeID: 3, Role: "learner"}},
+		},
+	}) {
+		t.Fatal("learner reporting leader must be rejected")
+	}
+
+	// 2. Non-member (node 9) reporting leader must be rejected.
+	if runVerify(9, nodeStatusJSON{
+		NodeID: 9, Role: "leader", Term: 2, CommitIndex: 1,
+		Membership: &membershipJSON{
+			Voters: []membershipMemberJSON{{NodeID: 9, Role: "voter"}},
+		},
+	}) {
+		t.Fatal("non-member reporting leader must be rejected")
+	}
+
+	// 3. Old leader (node 1) reporting leader must be rejected.
+	if runVerify(1, nodeStatusJSON{
+		NodeID: 1, Role: "leader", Term: 2, CommitIndex: 1,
+		Membership: &membershipJSON{
+			Voters: []membershipMemberJSON{{NodeID: 1, Role: "voter"}, {NodeID: 2, Role: "voter"}},
+		},
+	}) {
+		t.Fatal("old leader reporting leader must be rejected")
+	}
+
+	// 4. Valid distinct voter (node 2) in higher term reporting leader must be accepted.
+	if !runVerify(2, nodeStatusJSON{
+		NodeID: 2, Role: "leader", Term: 2, CommitIndex: 1,
+		Membership: &membershipJSON{
+			Voters:   []membershipMemberJSON{{NodeID: 1, Role: "voter"}, {NodeID: 2, Role: "voter"}},
+			Learners: []membershipMemberJSON{{NodeID: 3, Role: "learner"}},
+		},
+	}) {
+		t.Fatal("expected valid distinct voter leader in higher term to be accepted")
+	}
 }
 
 func httpGet(t *testing.T, url string) (*http.Response, []byte) {

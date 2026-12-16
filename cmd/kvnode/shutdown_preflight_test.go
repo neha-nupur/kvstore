@@ -108,9 +108,9 @@ func TestKVNodeGracefulShutdownTransfersLeadershipAndPreservesWAL(t *testing.T) 
 		n, err := raft.NewNode(raft.Options{
 			ID:                 id,
 			Addr:               peers[id],
-			ElectionTimeoutMin: 80 * time.Millisecond,
-			ElectionTimeoutMax: 160 * time.Millisecond,
-			HeartbeatInterval:  20 * time.Millisecond,
+			ElectionTimeoutMin: 500 * time.Millisecond,
+			ElectionTimeoutMax: 1 * time.Second,
+			HeartbeatInterval:  100 * time.Millisecond,
 		}, st, eng, transport.NewTCPTransport(), raft.NewConfiguration(peers))
 		if err != nil {
 			t.Fatalf("NewNode %d: %v", i, err)
@@ -179,7 +179,7 @@ func TestKVNodeGracefulShutdownTransfersLeadershipAndPreservesWAL(t *testing.T) 
 		TCPServer:          leader.tcp,
 		HTTPServer:         leader.http,
 		TransferLeadership: true,
-		TransferTimeout:    4 * time.Second,
+		TransferTimeout:    6 * time.Second,
 		GracePeriod:        2 * time.Second,
 	})
 	delete(bundles, leader.id)

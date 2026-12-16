@@ -33,6 +33,10 @@ const SCOPE_GROUPS: { title: string; scopes: string[] }[] = [
     title: 'Telemetry & Alerting (Phase 10)',
     scopes: ['telemetry:read', 'telemetry:query', 'telemetry:manage', 'alerts:read', 'alerts:manage', 'alerts:silence', 'notifications:manage'],
   },
+  {
+    title: 'Federated Intelligence & RCA (Phase 11)',
+    scopes: ['analytics:read', 'intelligence:investigate', 'ai:query'],
+  },
 ]
 
 export function IntegrationsPage() {

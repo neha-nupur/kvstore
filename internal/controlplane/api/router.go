@@ -15,6 +15,7 @@ import (
 	backupservice "kvstore/internal/controlplane/backup"
 	"kvstore/internal/controlplane/cluster"
 	"kvstore/internal/controlplane/dataplane"
+	"kvstore/internal/controlplane/intelligence"
 	"kvstore/internal/controlplane/repository"
 	"kvstore/internal/controlplane/security"
 	"kvstore/internal/controlplane/sharding"
@@ -50,6 +51,8 @@ type Server struct {
 	sharding          *sharding.Service
 	telemetry         *cptel.Service
 	telemetryVerifier *dpauth.Verifier
+	intel             *intelligence.Service
+	intelRepo         repository.IntelligenceRepository
 	jwt               *security.JWTManager
 	mfaJWT            *security.JWTManager
 	mfaBox            *security.SecretBox
@@ -168,6 +171,13 @@ func (s *Server) WithTelemetry(svc *cptel.Service, ingestVerifier *dpauth.Verifi
 	return s
 }
 
+// WithIntelligence attaches the Phase 11 Federated Intelligence & RCA service.
+func (s *Server) WithIntelligence(svc *intelligence.Service, repo repository.IntelligenceRepository) *Server {
+	s.intel = svc
+	s.intelRepo = repo
+	return s
+}
+
 func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v2/health", s.handleHealth)
 	s.mux.HandleFunc("GET /api/v2/version", s.handleVersion)
@@ -181,6 +191,7 @@ func (s *Server) routes() {
 	s.registerShardingRoutes()
 	s.registerExplorerRoutes()
 	s.registerTelemetryRoutes()
+	s.registerIntelligenceRoutes()
 	s.mux.HandleFunc("/api/v2/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusNotFound, "not_found", "API endpoint not found")
 	})

@@ -69,9 +69,10 @@ const (
 	PermAlertsManage           = "alerts:manage"
 	PermAlertsSilence          = "alerts:silence"
 	PermNotificationsManage    = "notifications:manage"
-	PermAnalytics              = "analytics:read"
-	PermAIAssistant            = "ai:query"
-	PermAlertManage            = "alert:manage"
+	PermAnalytics               = "analytics:read"
+	PermAIAssistant             = "ai:query"
+	PermIntelligenceInvestigate = "intelligence:investigate"
+	PermAlertManage             = "alert:manage"
 	PermBackupManage           = "backup:manage"
 	PermBackupRead             = "backup:read"
 	PermBackupCreate           = "backup:create"
@@ -108,7 +109,7 @@ var rolePermissions = map[string][]string{
 		PermTeamRead, PermTeamWrite, PermMemberRead, PermMemberInvite, PermMemberManage,
 		PermClusterRead, PermClusterWrite, PermClusterArchive, PermClusterHealthRead, PermClusterHealthRefresh, PermClusterQuorumValidate, PermClusterDriftRead, PermClusterOperationRead, PermClusterOperationManage, PermClusterScale, PermNodeRead, PermNodeWrite, PermNodeDrain, PermShardRead, PermShardWrite, PermShardPlan, PermShardRebalance, PermTopologyRead, PermTopologyManage,
 		PermDataRead, PermDataKeysList, PermDataHistoryRead, PermDataTxnsRead, PermDataMetadataRead, PermDataExport, PermDataWrite, PermTxnManage,
-		PermMonitoring, PermTelemetryRead, PermTelemetryQuery, PermTelemetryManage, PermAlertsRead, PermAlertsManage, PermAlertsSilence, PermNotificationsManage, PermAnalytics, PermAIAssistant, PermAlertManage, PermBackupManage,
+		PermMonitoring, PermTelemetryRead, PermTelemetryQuery, PermTelemetryManage, PermAlertsRead, PermAlertsManage, PermAlertsSilence, PermNotificationsManage, PermAnalytics, PermAIAssistant, PermIntelligenceInvestigate, PermAlertManage, PermBackupManage,
 		PermBackupRead, PermBackupCreate, PermBackupVerify, PermBackupPolicyManage, PermBackupRetentionManage, PermRestoreRead, PermRestoreValidate, PermRestoreExecute,
 		PermAPIKeyRead, PermAPIKeyManage, PermSecurityRead, PermSecurityManage, PermAuditRead,
 		PermDataPlaneCredRead, PermDataPlaneCredManage,
@@ -119,7 +120,7 @@ var rolePermissions = map[string][]string{
 		PermTeamRead, PermTeamWrite, PermMemberRead, PermMemberInvite, PermMemberManage,
 		PermClusterRead, PermClusterWrite, PermClusterArchive, PermClusterHealthRead, PermClusterHealthRefresh, PermClusterQuorumValidate, PermClusterDriftRead, PermClusterOperationRead, PermClusterOperationManage, PermClusterScale, PermNodeRead, PermNodeWrite, PermNodeDrain, PermShardRead, PermShardWrite, PermShardPlan, PermShardRebalance, PermTopologyRead, PermTopologyManage,
 		PermDataRead, PermDataKeysList, PermDataHistoryRead, PermDataTxnsRead, PermDataMetadataRead, PermDataExport, PermDataWrite, PermTxnManage,
-		PermMonitoring, PermTelemetryRead, PermTelemetryQuery, PermTelemetryManage, PermAlertsRead, PermAlertsManage, PermAlertsSilence, PermNotificationsManage, PermAnalytics, PermAIAssistant, PermAlertManage, PermBackupManage,
+		PermMonitoring, PermTelemetryRead, PermTelemetryQuery, PermTelemetryManage, PermAlertsRead, PermAlertsManage, PermAlertsSilence, PermNotificationsManage, PermAnalytics, PermAIAssistant, PermIntelligenceInvestigate, PermAlertManage, PermBackupManage,
 		PermBackupRead, PermBackupCreate, PermBackupVerify, PermBackupPolicyManage, PermBackupRetentionManage, PermRestoreRead, PermRestoreValidate, PermRestoreExecute,
 		PermAPIKeyRead, PermAPIKeyManage, PermSecurityRead, PermAuditRead,
 		PermDataPlaneCredRead, PermDataPlaneCredManage,
@@ -136,7 +137,7 @@ var rolePermissions = map[string][]string{
 		PermOrgRead, PermProjectRead, PermProjectWrite, PermEnvRead, PermEnvWrite, PermTeamRead,
 		PermClusterRead, PermClusterWrite, PermClusterArchive, PermClusterHealthRead, PermClusterHealthRefresh, PermClusterQuorumValidate, PermClusterDriftRead, PermClusterOperationRead, PermClusterOperationManage, PermClusterScale, PermNodeRead, PermNodeWrite, PermNodeDrain, PermShardRead, PermShardWrite, PermShardPlan, PermShardRebalance, PermTopologyRead, PermTopologyManage,
 		PermDataPlaneCredRead, PermDataPlaneCredManage,
-		PermMonitoring, PermTelemetryRead, PermTelemetryQuery, PermTelemetryManage, PermAlertsRead, PermAlertsManage, PermAlertsSilence, PermNotificationsManage, PermAnalytics, PermAIAssistant, PermAlertManage, PermBackupManage,
+		PermMonitoring, PermTelemetryRead, PermTelemetryQuery, PermTelemetryManage, PermAlertsRead, PermAlertsManage, PermAlertsSilence, PermNotificationsManage, PermAnalytics, PermAIAssistant, PermIntelligenceInvestigate, PermAlertManage, PermBackupManage,
 		PermBackupRead, PermBackupCreate, PermBackupVerify, PermBackupPolicyManage, PermBackupRetentionManage, PermRestoreRead, PermRestoreValidate, PermRestoreExecute,
 	},
 	RoleDeveloper: {
@@ -151,20 +152,20 @@ var rolePermissions = map[string][]string{
 		PermOrgRead, PermProjectRead, PermEnvRead, PermTeamRead,
 		PermClusterRead, PermNodeRead, PermShardRead, PermShardPlan, PermShardRebalance, PermTopologyRead,
 		PermClusterHealthRead, PermClusterHealthRefresh, PermClusterQuorumValidate, PermClusterDriftRead, PermClusterOperationRead, PermClusterOperationManage,
-		PermMonitoring, PermTelemetryRead, PermTelemetryQuery, PermTelemetryManage, PermAlertsRead, PermAlertsManage, PermAlertsSilence, PermNotificationsManage, PermAnalytics, PermAIAssistant, PermAlertManage, PermBackupManage,
+		PermMonitoring, PermTelemetryRead, PermTelemetryQuery, PermTelemetryManage, PermAlertsRead, PermAlertsManage, PermAlertsSilence, PermNotificationsManage, PermAnalytics, PermAIAssistant, PermIntelligenceInvestigate, PermAlertManage, PermBackupManage,
 		PermBackupRead, PermBackupCreate, PermBackupVerify, PermRestoreRead, PermRestoreValidate,
 	},
 	RoleAnalyst: {
 		PermOrgRead, PermProjectRead, PermEnvRead, PermTeamRead,
 		PermClusterRead, PermClusterHealthRead, PermClusterQuorumValidate, PermClusterDriftRead, PermClusterOperationRead, PermNodeRead, PermShardRead, PermTopologyRead, PermDataRead, PermDataKeysList, PermDataHistoryRead, PermDataTxnsRead, PermDataMetadataRead, PermDataExport,
-		PermBackupRead, PermMonitoring, PermTelemetryRead, PermTelemetryQuery, PermAlertsRead, PermAnalytics, PermAIAssistant,
+		PermBackupRead, PermMonitoring, PermTelemetryRead, PermTelemetryQuery, PermAlertsRead, PermAnalytics, PermAIAssistant, PermIntelligenceInvestigate,
 	},
 	RoleBillingAdmin: {
 		PermOrgRead, PermOrgBilling, PermProjectRead, PermTeamRead,
 	},
 	RoleReadOnly: {
 		PermOrgRead, PermProjectRead, PermEnvRead, PermTeamRead,
-		PermClusterRead, PermClusterHealthRead, PermClusterQuorumValidate, PermClusterDriftRead, PermClusterOperationRead, PermNodeRead, PermShardRead, PermTopologyRead, PermBackupRead, PermRestoreRead, PermMonitoring, PermTelemetryRead, PermTelemetryQuery, PermAlertsRead,
+		PermClusterRead, PermClusterHealthRead, PermClusterQuorumValidate, PermClusterDriftRead, PermClusterOperationRead, PermNodeRead, PermShardRead, PermTopologyRead, PermBackupRead, PermRestoreRead, PermMonitoring, PermTelemetryRead, PermTelemetryQuery, PermAlertsRead, PermAnalytics,
 	},
 }
 

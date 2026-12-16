@@ -26,6 +26,7 @@ import (
 	"kvstore/internal/controlplane/config"
 	"kvstore/internal/controlplane/dataplane"
 	"kvstore/internal/controlplane/db"
+	"kvstore/internal/controlplane/intelligence"
 	"kvstore/internal/controlplane/logging"
 	"kvstore/internal/controlplane/migrations"
 	"kvstore/internal/controlplane/security"
@@ -223,6 +224,10 @@ func main() {
 	telemetrySvc.Start(ctx)
 	defer telemetrySvc.Stop()
 
+	intelSvc := intelligence.NewService(database, database, database, dpAgg, database, database, database, database, intelligence.DefaultOptions(), logger)
+	intelSvc.Start(ctx)
+	defer intelSvc.Stop()
+
 	apiSrv := api.NewServer(database, logger, cfg.CORSOrigins, cfg.WebDistDir, api.BuildInfo{
 		Version:   version,
 		BuildTime: buildTime,
@@ -233,7 +238,8 @@ func main() {
 		WithDataPlaneClientAuth(database, dpClientAuth, dpClient).
 		WithBackups(backupSvc).
 		WithSharding(shardSvc).
-		WithTelemetry(telemetrySvc, dpClientAuth.AsVerifier())
+		WithTelemetry(telemetrySvc, dpClientAuth.AsVerifier()).
+		WithIntelligence(intelSvc, database)
 
 	var tlsCfg *tls.Config
 	if cfg.TLSEnabled {

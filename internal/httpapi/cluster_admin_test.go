@@ -97,9 +97,9 @@ func newMultiNodeHarness(t *testing.T, count int, secret string) *multiNodeHarne
 		opts := raft.Options{
 			ID:                 p.id,
 			Addr:               p.tcpAddr,
-			ElectionTimeoutMin: 80 * time.Millisecond,
-			ElectionTimeoutMax: 160 * time.Millisecond,
-			HeartbeatInterval:  20 * time.Millisecond,
+			ElectionTimeoutMin: 500 * time.Millisecond,
+			ElectionTimeoutMax: 1 * time.Second,
+			HeartbeatInterval:  100 * time.Millisecond,
 		}
 		cfg := raft.NewConfiguration(peers)
 		node, err := raft.NewNode(opts, p.st, p.engine, tp, cfg)
@@ -160,9 +160,9 @@ func (h *multiNodeHarness) startJoinNode(id raft.NodeID) {
 	opts := raft.Options{
 		ID:                 id,
 		Addr:               tcpAddr,
-		ElectionTimeoutMin: 80 * time.Millisecond,
-		ElectionTimeoutMax: 160 * time.Millisecond,
-		HeartbeatInterval:  20 * time.Millisecond,
+		ElectionTimeoutMin: 500 * time.Millisecond,
+		ElectionTimeoutMax: 1 * time.Second,
+		HeartbeatInterval:  100 * time.Millisecond,
 	}
 	// Safe join mode: empty initial voters configuration.
 	cfg := raft.NewConfiguration(map[raft.NodeID]string{})

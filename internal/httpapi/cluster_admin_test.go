@@ -525,10 +525,17 @@ func TestClusterAdminLifecycleAddPromoteTransferDrainRemove(t *testing.T) {
 	if len(oldLeaderSt.ReplicationProgress) != 0 {
 		t.Fatalf("stepped-down leader must not expose stale replication_progress, got %+v", oldLeaderSt.ReplicationProgress)
 	}
-	_, newLeaderStatusBody := httpGet(t, h.httpBases[4]+"/api/v1/status")
 	var newLeaderSt nodeStatusJSON
-	if err := json.Unmarshal(newLeaderStatusBody, &newLeaderSt); err != nil {
-		t.Fatalf("decode new leader status: %v", err)
+	statusDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(statusDeadline) {
+		_, newLeaderStatusBody := httpGet(t, h.httpBases[4]+"/api/v1/status")
+		if err := json.Unmarshal(newLeaderStatusBody, &newLeaderSt); err != nil {
+			t.Fatalf("decode new leader status: %v", err)
+		}
+		if len(newLeaderSt.ReplicationProgress) == 4 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
 	}
 	if len(newLeaderSt.ReplicationProgress) != 4 {
 		t.Fatalf("expected new leader 4 to expose 4 replication_progress entries, got %+v", newLeaderSt.ReplicationProgress)

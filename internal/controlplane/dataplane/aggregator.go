@@ -197,12 +197,13 @@ func (a *Aggregator) RefreshCluster(ctx context.Context, orgID, clusterID string
 	a.mu.Lock()
 	if _, busy := a.inFlight[clusterID]; busy {
 		cached := a.cache[clusterID]
-		a.mu.Unlock()
 		if cached != nil && cached.orgID == orgID {
 			rep := cached.latest
+			a.mu.Unlock()
 			rep.Stale = time.Since(rep.ObservedAt) > a.staleAfter
 			return rep, nil
 		}
+		a.mu.Unlock()
 		return ClusterHealthReport{
 			ClusterID:  clusterID,
 			Health:     HealthUnknown,
@@ -524,11 +525,12 @@ func (a *Aggregator) GetCachedHealth(ctx context.Context, orgID, clusterID strin
 	}
 	a.mu.RLock()
 	ce := a.cache[clusterID]
-	a.mu.RUnlock()
 	if ce == nil || ce.orgID != orgID {
+		a.mu.RUnlock()
 		return ClusterHealthReport{}, false, nil
 	}
 	rep := ce.latest
+	a.mu.RUnlock()
 	if now.Sub(rep.ObservedAt) > a.staleAfter {
 		rep.Stale = true
 	}

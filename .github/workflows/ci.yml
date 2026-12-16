@@ -132,11 +132,40 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
 
+      - name: Collect Windows & Go environment diagnostics
+        run: |
+          New-Item -ItemType Directory -Force -Path "ci-logs" | Out-Null
+          @(
+            "=== OS & RUNNER ==="
+            "OSDescription: $([System.Runtime.InteropServices.RuntimeInformation]::OSDescription)"
+            "OSArchitecture: $([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture)"
+            "ProcessorCount: $([System.Environment]::ProcessorCount)"
+            "=== GO ==="
+            (go version)
+            (go env CGO_ENABLED CC GOOS GOARCH GOMODCACHE GOCACHE GOPROXY GOTOOLCHAIN)
+            "=== NODE ==="
+            "node: $(node --version)"
+            "npm: $(npm --version)"
+            "=== EXECUTION SETTINGS ==="
+            "GOMAXPROCS=$env:GOMAXPROCS"
+            "GOFLAGS=$env:GOFLAGS"
+          ) | Tee-Object -FilePath "ci-logs/env-windows.txt"
+
       - name: Run go vet
-        run: go vet ./...
+        run: |
+          $ErrorActionPreference = "Continue"
+          go vet ./... 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath "ci-logs/go-vet-windows.log"
+          $rc = $LASTEXITCODE
+          Add-Content -Path "ci-logs/go-vet-windows.log" -Value "go vet ./... exited with code $rc"
+          exit $rc
 
       - name: Run Go tests (SQLite, Data Plane & Fault Suite)
-        run: go test -count=1 ./...
+        run: |
+          $ErrorActionPreference = "Continue"
+          go test -count=1 ./... 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath "ci-logs/go-test-windows.log"
+          $rc = $LASTEXITCODE
+          "go test -count=1 ./... exited with code $rc" | Tee-Object -FilePath "ci-logs/go-test-windows.log" -Append
+          exit $rc
 
       - name: Build all binaries into temporary directory
         run: |
@@ -157,3 +186,12 @@ jobs:
           npm ci
           npm run typecheck
           npm run build
+
+      - name: Upload Windows diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-dev-parity-diagnostics
+          path: ci-logs/
+          retention-days: 14
+          if-no-files-found: warn

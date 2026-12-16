@@ -287,7 +287,7 @@ func (p *Planner) PlanPlacement(ctx context.Context, orgID, clusterID string, re
 		return eligible[i].RaftNodeID < eligible[j].RaftNodeID
 	})
 
-	selected := make([]NodeEvaluation, 0, req.ReplicationFactor)
+	selected := make([]NodeEvaluation, 0, len(eligible))
 	chosenDomains := make(map[string]bool)
 	for _, dom := range keysSorted(usedDomainsForShard) {
 		chosenDomains[dom] = true

@@ -25,8 +25,8 @@ func TestSQLiteOpenAndMigrationsIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("migrations.Run #1: %v", err)
 	}
-	if applied != 4 {
-		t.Fatalf("expected 4 applied migrations on fresh db, got %d", applied)
+	if applied != 10 {
+		t.Fatalf("expected 10 applied migrations on fresh db, got %d", applied)
 	}
 
 	// Second run must be idempotent.
@@ -42,7 +42,7 @@ func TestSQLiteOpenAndMigrationsIdempotent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("HealthCheck: %v", err)
 	}
-	if !health.Connected || health.Driver != config.DriverSQLite || health.MigrationsApplied != 4 {
+	if !health.Connected || health.Driver != config.DriverSQLite || health.MigrationsApplied != 10 {
 		t.Fatalf("unexpected health: %+v", health)
 	}
 

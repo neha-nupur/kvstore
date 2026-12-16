@@ -54,6 +54,7 @@ import (
 	"time"
 
 	"kvstore/internal/client"
+	"kvstore/internal/explorer"
 	"kvstore/internal/shard"
 	"kvstore/internal/transport"
 	"kvstore/internal/wal"
@@ -84,12 +85,23 @@ type coordRecord struct {
 // fsync'd WAL (separate from any shard's) so its decisions survive a
 // gateway restart independent of every shard it talks to.
 type coordinator struct {
+	mu        sync.RWMutex
+	walMu     sync.Mutex
 	log       *wal.WAL
 	clients   map[shard.ID]*client.Client
 	ring      *shard.Ring
+	dataDir   string
+	inFlight  map[uint64]coordRecord
 	logger    *log.Logger
 	closeOnce sync.Once
 	closeErr  error
+}
+
+// PendingTxnInfo summarizes one unresolved 2PC transaction observed by the coordinator.
+type PendingTxnInfo struct {
+	TxnID    uint64     `json:"txn_id"`
+	Decision string     `json:"decision"`
+	Shards   []shard.ID `json:"shards"`
 }
 
 // Close flushes and closes the coordinator's decision log WAL. It is safe
@@ -111,7 +123,39 @@ func newCoordinator(dataDir string, clients map[shard.ID]*client.Client, ring *s
 	if err != nil {
 		return nil, fmt.Errorf("coordinator: opening decision log: %w", err)
 	}
-	return &coordinator{log: w, clients: clients, ring: ring, logger: log.New(os.Stderr, "[kvgateway-coordinator] ", log.LstdFlags|log.LUTC)}, nil
+	cp := make(map[shard.ID]*client.Client, len(clients))
+	for k, v := range clients {
+		cp[k] = v
+	}
+	return &coordinator{
+		log:      w,
+		clients:  cp,
+		ring:     ring,
+		dataDir:  dataDir,
+		inFlight: make(map[uint64]coordRecord),
+		logger:   log.New(os.Stderr, "[kvgateway-coordinator] ", log.LstdFlags|log.LUTC),
+	}, nil
+}
+
+// SetClients atomically updates shard client handles when kvgateway reloads topology.
+func (co *coordinator) SetClients(clients map[shard.ID]*client.Client) {
+	if co == nil {
+		return
+	}
+	cp := make(map[shard.ID]*client.Client, len(clients))
+	for k, v := range clients {
+		cp[k] = v
+	}
+	co.mu.Lock()
+	co.clients = cp
+	co.mu.Unlock()
+}
+
+func (co *coordinator) clientForShard(id shard.ID) (*client.Client, bool) {
+	co.mu.RLock()
+	defer co.mu.RUnlock()
+	c, ok := co.clients[id]
+	return c, ok
 }
 
 func (co *coordinator) appendRecord(rec coordRecord) error {
@@ -119,6 +163,8 @@ func (co *coordinator) appendRecord(rec coordRecord) error {
 	if err != nil {
 		return err
 	}
+	co.walMu.Lock()
+	defer co.walMu.Unlock()
 	if _, err := co.log.Append(buf); err != nil {
 		return err
 	}
@@ -162,16 +208,28 @@ func (co *coordinator) ExecuteCrossShard(ctx context.Context, opsByShard map[sha
 		shardIDs = append(shardIDs, id)
 	}
 
-	if err := co.appendRecord(coordRecord{Kind: recBegin, TxnID: txnID, Shards: shardIDs, Ops: opsByShard}); err != nil {
+	rec := coordRecord{Kind: recBegin, TxnID: txnID, Shards: shardIDs, Ops: opsByShard}
+	if err := co.appendRecord(rec); err != nil {
 		return fmt.Errorf("kvgateway: durable log write failed, aborting before contacting any shard: %w", err)
 	}
+	co.mu.Lock()
+	if co.inFlight == nil {
+		co.inFlight = make(map[uint64]coordRecord)
+	}
+	co.inFlight[txnID] = rec
+	co.mu.Unlock()
+	defer func() {
+		co.mu.Lock()
+		delete(co.inFlight, txnID)
+		co.mu.Unlock()
+	}()
 
 	// Note: we deliberately don't track which shards prepared — on abort
 	// we resolve ALL of them, and AbortPrepared on a never-prepared shard
 	// is a documented no-op (see the protocol notes above).
 	var prepareErr error
 	for _, id := range shardIDs {
-		c, ok := co.clients[id]
+		c, ok := co.clientForShard(id)
 		if !ok {
 			prepareErr = fmt.Errorf("shard %q not found in routing table", id)
 			break
@@ -234,7 +292,7 @@ func (co *coordinator) ExecuteCrossShard(ctx context.Context, opsByShard map[sha
 func (co *coordinator) resolveAll(ctx context.Context, txnID uint64, shards []shard.ID, commit bool) bool {
 	allOK := true
 	for _, id := range shards {
-		c, ok := co.clients[id]
+		c, ok := co.clientForShard(id)
 		if !ok {
 			allOK = false
 			continue
@@ -348,4 +406,187 @@ func decisionName(k coordRecordKind) string {
 		return "commit"
 	}
 	return "abort"
+}
+
+// PendingTransactions inspects the persisted WAL decision log and in-memory active
+// map for unresolved cross-shard 2PC transactions ("begin" without "done").
+func (co *coordinator) PendingTransactions() ([]PendingTxnInfo, error) {
+	if co == nil {
+		return nil, nil
+	}
+	begins := make(map[uint64]coordRecord)
+	decisions := make(map[uint64]coordRecord)
+	done := make(map[uint64]bool)
+
+	co.walMu.Lock()
+	if co.dataDir != "" {
+		_, err := wal.Replay(co.dataDir, func(rec wal.Record) error {
+			var cr coordRecord
+			if err := gobDecodeCoordRecord(rec.Data, &cr); err != nil {
+				return err
+			}
+			switch cr.Kind {
+			case recBegin:
+				begins[cr.TxnID] = cr
+			case recCommitDecision, recAbortDecision:
+				decisions[cr.TxnID] = cr
+			case recDone:
+				done[cr.TxnID] = true
+			}
+			return nil
+		})
+		if err != nil {
+			co.walMu.Unlock()
+			return nil, err
+		}
+	}
+	co.walMu.Unlock()
+
+	co.mu.RLock()
+	for id, rec := range co.inFlight {
+		if _, ok := begins[id]; !ok {
+			begins[id] = rec
+		}
+	}
+	co.mu.RUnlock()
+
+	var out []PendingTxnInfo
+	for id, b := range begins {
+		if done[id] {
+			continue
+		}
+		dec := "undecided"
+		if d, ok := decisions[id]; ok {
+			dec = decisionName(d.Kind)
+		}
+		out = append(out, PendingTxnInfo{
+			TxnID:    id,
+			Decision: dec,
+			Shards:   append([]shard.ID(nil), b.Shards...),
+		})
+	}
+	return out, nil
+}
+
+// InspectTransaction summarizes one transaction from coordinator WAL and in-flight state
+// without ever exposing raw key/value write payloads.
+func (co *coordinator) InspectTransaction(txnID uint64) (explorer.TransactionInspection, bool, error) {
+	items, err := co.ListTransactions(2000)
+	if err != nil {
+		return explorer.TransactionInspection{}, false, err
+	}
+	for _, it := range items {
+		if it.TxnID == txnID {
+			return it, true, nil
+		}
+	}
+	return explorer.TransactionInspection{}, false, nil
+}
+
+// ListTransactions returns recent resolved and active 2PC transactions cleanly from coordinator state.
+func (co *coordinator) ListTransactions(limit int) ([]explorer.TransactionInspection, error) {
+	if co == nil {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	begins := make(map[uint64]coordRecord)
+	decisions := make(map[uint64]coordRecord)
+	done := make(map[uint64]bool)
+	var order []uint64
+
+	co.walMu.Lock()
+	if co.dataDir != "" {
+		_, err := wal.Replay(co.dataDir, func(rec wal.Record) error {
+			var cr coordRecord
+			if err := gobDecodeCoordRecord(rec.Data, &cr); err != nil {
+				return err
+			}
+			switch cr.Kind {
+			case recBegin:
+				if _, seen := begins[cr.TxnID]; !seen {
+					order = append(order, cr.TxnID)
+				}
+				begins[cr.TxnID] = cr
+			case recCommitDecision, recAbortDecision:
+				decisions[cr.TxnID] = cr
+			case recDone:
+				done[cr.TxnID] = true
+			}
+			return nil
+		})
+		if err != nil {
+			co.walMu.Unlock()
+			return nil, err
+		}
+	}
+	co.walMu.Unlock()
+
+	co.mu.RLock()
+	for id, rec := range co.inFlight {
+		if _, ok := begins[id]; !ok {
+			order = append(order, id)
+			begins[id] = rec
+		}
+	}
+	co.mu.RUnlock()
+
+	out := make([]explorer.TransactionInspection, 0, minIntGW(len(order), limit))
+	for i := len(order) - 1; i >= 0 && len(out) < limit; i-- {
+		id := order[i]
+		b := begins[id]
+		shards := make([]string, 0, len(b.Shards))
+		keyCount := 0
+		for _, sid := range b.Shards {
+			shards = append(shards, string(sid))
+			keyCount += len(b.Ops[sid])
+		}
+		dec := "undecided"
+		state := "prepared"
+		recStatus := "in_flight_or_recovery_pending"
+		if d, ok := decisions[id]; ok {
+			dec = decisionName(d.Kind)
+			if done[id] {
+				if d.Kind == recCommitDecision {
+					state = "committed"
+				} else {
+					state = "aborted"
+				}
+				recStatus = "resolved"
+			} else if d.Kind == recCommitDecision {
+				state = "commit_pending"
+				recStatus = "decision_logged_awaiting_participant_ack"
+			} else {
+				state = "abort_pending"
+				recStatus = "decision_logged_awaiting_participant_ack"
+			}
+		} else if done[id] {
+			dec = "abort"
+			state = "aborted"
+			recStatus = "resolved"
+		}
+		out = append(out, explorer.TransactionInspection{
+			TxnID:                id,
+			State:                state,
+			Decision:             dec,
+			Source:               "coordinator_wal",
+			CoordinatorAvailable: true,
+			ParticipatingShards:  shards,
+			IntentKeyCount:       keyCount,
+			RecoveryStatus:       recStatus,
+			Note:                 "Authoritative gateway 2PC coordinator decision log metadata; write values are intentionally redacted.",
+		})
+	}
+	return out, nil
+}
+
+func minIntGW(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }

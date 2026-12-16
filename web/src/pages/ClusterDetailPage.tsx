@@ -2,28 +2,40 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 import {
   Activity,
+  AlertTriangle,
   ArrowLeft,
   CheckCircle2,
   Edit3,
+  ExternalLink,
   Plus,
   RefreshCw,
+  RotateCcw,
   Server,
   ShieldCheck,
   XCircle,
 } from 'lucide-react'
 import {
   archiveCluster,
+  cancelClusterOperation,
   Cluster,
+  ClusterDriftReport,
   ClusterHealthResponse,
   ClusterHealthState,
   ClusterNode,
+  ClusterOperation,
+  DriftStatus,
   getCluster,
+  getClusterDrift,
   getClusterHealth,
   getClusterNode,
+  isCancellableOperationState,
+  isTerminalOperationState,
   LifecycleOperation,
   listClusterNodes,
+  listClusterOperations,
   NodeHealth,
   QuorumValidationResponse,
+  reconcileClusterOperation,
   refreshClusterHealth,
   registerClusterNode,
   updateCluster,
@@ -53,6 +65,22 @@ function fmtNum(v: number | undefined | null, suffix = ''): string {
   return `${v}${suffix}`
 }
 
+function driftTone(status: DriftStatus): 'success' | 'warning' | 'error' | 'violet' | 'neutral' {
+  switch (status) {
+    case 'in_sync':
+      return 'success'
+    case 'drifted':
+    case 'unreachable':
+      return 'error'
+    case 'transitioning':
+      return 'violet'
+    case 'stale_telemetry':
+      return 'warning'
+    default:
+      return 'neutral'
+  }
+}
+
 export function ClusterDetailPage() {
   const { clusterId = '' } = useParams()
   const navigate = useNavigate()
@@ -61,10 +89,14 @@ export function ClusterDetailPage() {
 
   const [cluster, setCluster] = useState<Cluster | null>(null)
   const [health, setHealth] = useState<ClusterHealthResponse | null>(null)
+  const [drift, setDrift] = useState<ClusterDriftReport | null>(null)
+  const [operations, setOperations] = useState<ClusterOperation[]>([])
   const [nodes, setNodes] = useState<ClusterNode[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
+  const [opActionBusyId, setOpActionBusyId] = useState<string | null>(null)
+  const [opActionError, setOpActionError] = useState<string | null>(null)
 
   const [refreshBusy, setRefreshBusy] = useState(false)
   const [refreshError, setRefreshError] = useState<string | null>(null)
@@ -111,9 +143,11 @@ export function ClusterDetailPage() {
   const [archiveBusy, setArchiveBusy] = useState(false)
 
   const loadAll = useCallback(
-    async (signal?: AbortSignal) => {
+    async (signal?: AbortSignal, silent = false) => {
       if (!activeOrgId || !clusterId) return
-      setLoading(true)
+      if (!silent) {
+        setLoading(true)
+      }
       setError(null)
       try {
         const [cl, nodesPage] = await Promise.all([
@@ -124,17 +158,20 @@ export function ClusterDetailPage() {
         setCluster(cl)
         setNodes(nodesPage.items)
 
-        try {
-          const h = await getClusterHealth(activeOrgId, clusterId, signal)
-          if (!signal?.aborted) setHealth(h)
-        } catch {
-          if (!signal?.aborted) setHealth(null)
-        }
+        const [hRes, dRes, opRes] = await Promise.allSettled([
+          getClusterHealth(activeOrgId, clusterId, signal),
+          getClusterDrift(activeOrgId, clusterId, false, signal),
+          listClusterOperations(activeOrgId, clusterId, { limit: 25 }, signal),
+        ])
+        if (signal?.aborted) return
+        setHealth(hRes.status === 'fulfilled' ? hRes.value : null)
+        setDrift(dRes.status === 'fulfilled' ? dRes.value : null)
+        setOperations(opRes.status === 'fulfilled' ? opRes.value.items : [])
       } catch (err) {
         if (signal?.aborted) return
         setError(err instanceof Error ? err.message : 'Failed to load cluster details')
       } finally {
-        if (!signal?.aborted) setLoading(false)
+        if (!signal?.aborted && !silent) setLoading(false)
       }
     },
     [activeOrgId, clusterId],
@@ -145,6 +182,24 @@ export function ClusterDetailPage() {
     void loadAll(controller.signal)
     return () => controller.abort()
   }, [loadAll])
+
+  const hasActiveOps = useMemo(
+    () => operations.some((op) => !isTerminalOperationState(op.state)),
+    [operations],
+  )
+
+  useEffect(() => {
+    if (!activeOrgId || !clusterId || !hasActiveOps) return
+    let active = true
+    const timer = window.setInterval(() => {
+      if (!active) return
+      void loadAll(undefined, true)
+    }, 2500)
+    return () => {
+      active = false
+      window.clearInterval(timer)
+    }
+  }, [activeOrgId, clusterId, hasActiveOps, loadAll])
 
   const projectName = useMemo(
     () => projects.find((p) => p.id === cluster?.project_id)?.name ?? cluster?.project_id ?? '—',
@@ -170,11 +225,47 @@ export function ClusterDetailPage() {
     try {
       const h = await refreshClusterHealth(activeOrgId, clusterId)
       setHealth(h)
+      try {
+        const dr = await getClusterDrift(activeOrgId, clusterId, false)
+        setDrift(dr)
+      } catch {
+        // leave previous drift state untouched if unavailable
+      }
       setNotice(`Health observation refreshed (${h.health}).`)
     } catch (err) {
       setRefreshError(err instanceof Error ? err.message : 'Health refresh failed')
     } finally {
       setRefreshBusy(false)
+    }
+  }
+
+  const handleReconcileOp = async (op: ClusterOperation) => {
+    if (!activeOrgId || opActionBusyId) return
+    setOpActionBusyId(op.id)
+    setOpActionError(null)
+    try {
+      const updated = await reconcileClusterOperation(activeOrgId, op.cluster_id, op.id)
+      setNotice(`Reconciled ${updated.id}: state is "${updated.state}".`)
+      await loadAll(undefined, true)
+    } catch (err) {
+      setOpActionError(err instanceof Error ? err.message : 'Reconciliation failed')
+    } finally {
+      setOpActionBusyId(null)
+    }
+  }
+
+  const handleCancelOp = async (op: ClusterOperation) => {
+    if (!activeOrgId || opActionBusyId) return
+    setOpActionBusyId(op.id)
+    setOpActionError(null)
+    try {
+      const updated = await cancelClusterOperation(activeOrgId, op.cluster_id, op.id)
+      setNotice(`Operation ${updated.id} transitioned to "${updated.state}".`)
+      await loadAll(undefined, true)
+    } catch (err) {
+      setOpActionError(err instanceof Error ? err.message : 'Cancellation rejected')
+    } finally {
+      setOpActionBusyId(null)
     }
   }
 
@@ -356,6 +447,20 @@ export function ClusterDetailPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <Link
+            to={`/shards?clusterId=${encodeURIComponent(cluster.id)}`}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-[#101828] dark:text-slate-200 dark:hover:bg-slate-800"
+          >
+            <ExternalLink className="h-3.5 w-3.5" />
+            Shards &amp; Topology
+          </Link>
+          <Link
+            to={`/backups?clusterId=${encodeURIComponent(cluster.id)}`}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-[#101828] dark:text-slate-200 dark:hover:bg-slate-800"
+          >
+            <ExternalLink className="h-3.5 w-3.5" />
+            Backups &amp; DR
+          </Link>
           {can('cluster:health:refresh') && (
             <button
               type="button"
@@ -462,6 +567,21 @@ export function ClusterDetailPage() {
                     : 'disabled'}
                 {health.gateway.error ? ` · Error: ${health.gateway.error}` : ''}
               </div>
+              {health.gateway.shards && health.gateway.shards.length > 0 && (
+                <div className="mt-2 space-y-1 text-[11px] text-slate-600 dark:text-slate-300">
+                  {health.gateway.shards.map((sh) => (
+                    <div key={sh.id} className="font-mono">
+                      <span className="font-semibold">{sh.id}:</span>{' '}
+                      {sh.members && sh.members.length > 0
+                        ? sh.members.join(', ')
+                        : sh.error
+                          ? `Unavailable (${sh.error})`
+                          : 'No live shard members observed'}
+                      {sh.stale ? ' [stale]' : ''}
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
@@ -536,6 +656,50 @@ export function ClusterDetailPage() {
           </dl>
         </Card>
       </div>
+
+      {/* Authoritative Raft Membership & Drift Detection (Read-Only) */}
+      <Card
+        title="Metadata-vs-Raft Drift Detection (Read-Only)"
+        subtitle="Compares registered Control Plane metadata against live Data Plane Raft membership without mutating either side."
+        action={
+          drift ? (
+            <Badge tone={driftTone(drift.status)}>
+              {drift.status}
+              {drift.stale ? ' (stale)' : ''}
+            </Badge>
+          ) : undefined
+        }
+      >
+        {!drift ? (
+          <p className="text-xs text-slate-500">Drift observation unavailable. Refresh cluster health to inspect live Raft membership.</p>
+        ) : (
+          <div className="space-y-3 text-xs">
+            <p className="text-slate-700 dark:text-slate-300">{drift.summary}</p>
+            <div className="grid grid-cols-2 gap-2 font-mono text-[11px] text-slate-600 dark:text-slate-300 sm:grid-cols-4">
+              <div>Configured RF: {drift.configured_rf}</div>
+              <div>Registered Nodes: {drift.configured_nodes_count}</div>
+              <div>Observed Voters: {drift.observed_membership?.voters?.length ?? 0}</div>
+              <div>Observed Learners: {drift.observed_membership?.learners?.length ?? 0}</div>
+            </div>
+            {drift.discrepancies.length > 0 && (
+              <div className="space-y-2">
+                {drift.discrepancies.map((d, idx) => (
+                  <div
+                    key={`${d.code}-${d.raft_node_id ?? idx}`}
+                    className="rounded-lg border border-amber-300 bg-amber-50 p-2.5 text-[11px] text-amber-900 dark:border-amber-700/60 dark:bg-[#F59E0B]/10 dark:text-amber-200"
+                  >
+                    <div className="flex items-center gap-2 font-semibold">
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                      <span>[{d.severity.toUpperCase()}] {d.summary}</span>
+                    </div>
+                    <div className="mt-1 opacity-90">Guidance: {d.guidance}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </Card>
 
       {/* Nodes Management */}
       <Card
@@ -663,6 +827,89 @@ export function ClusterDetailPage() {
               <div>TCP: {selectedNode.tcp_addr}</div>
               <div>HTTP: {selectedNode.http_addr || '—'}</div>
             </div>
+          </div>
+        )}
+      </Card>
+
+      {/* Cluster Membership Operations & History */}
+      <Card
+        title="Cluster Operations & Reconciliation History"
+        subtitle="Durable, lease-locked Raft membership operations reconciled against live Data Plane state."
+        action={
+          <Link
+            to={`/nodes?cluster_id=${encodeURIComponent(cluster.id)}`}
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-300 px-2.5 py-1 text-xs font-medium text-[#3978F6] hover:bg-slate-50 dark:border-slate-700 dark:hover:bg-slate-800"
+          >
+            Open Nodes &amp; Operations Console <ExternalLink className="h-3 w-3" />
+          </Link>
+        }
+      >
+        {opActionError && <ErrorBanner title="Operation action failed" message={opActionError} />}
+        {operations.length === 0 ? (
+          <EmptyState
+            title="No membership operations recorded for this cluster"
+            description="Submit add_learner, promote_learner, remove_member, transfer_leadership, or drain_member from the Nodes & Operations Console."
+          />
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="border-b border-slate-200 text-[11px] uppercase tracking-wider text-slate-500 dark:border-slate-800 dark:text-slate-400">
+                <tr>
+                  <th className="py-2 pr-3">Operation ID</th>
+                  <th className="py-2 px-3">Type / Target</th>
+                  <th className="py-2 px-3">State &amp; Reconciliation</th>
+                  <th className="py-2 px-3">Attempt / Updated</th>
+                  <th className="py-2 pl-3 text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {operations.map((op) => (
+                  <tr key={op.id}>
+                    <td className="py-2 pr-3 font-mono text-[11px]">{op.id}</td>
+                    <td className="py-2 px-3 font-mono text-[11px]">
+                      {op.op_type} · Raft #{op.target_raft_node_id}
+                    </td>
+                    <td className="py-2 px-3">
+                      <Badge tone={op.state === 'completed' ? 'success' : op.state === 'failed' || op.state === 'cancelled' ? 'error' : op.state === 'pending_reconciliation' ? 'warning' : 'info'}>
+                        {op.state}
+                      </Badge>
+                      {(op.reconcile_reason || op.failure_message) && (
+                        <div className="mt-0.5 text-[11px] text-slate-500">
+                          {op.reconcile_reason || op.failure_message}
+                        </div>
+                      )}
+                    </td>
+                    <td className="py-2 px-3 font-mono text-[11px] text-slate-500">
+                      Attempt {op.attempt} · {new Date(op.updated_at).toLocaleTimeString()}
+                    </td>
+                    <td className="py-2 pl-3 text-right">
+                      <div className="inline-flex gap-1.5">
+                        {can('cluster:operation:manage') && !isTerminalOperationState(op.state) && (
+                          <button
+                            type="button"
+                            disabled={opActionBusyId === op.id}
+                            onClick={() => void handleReconcileOp(op)}
+                            className="inline-flex items-center gap-1 rounded border border-slate-300 px-2 py-1 text-[11px] dark:border-slate-700"
+                          >
+                            <RotateCcw className="h-3 w-3" /> Reconcile
+                          </button>
+                        )}
+                        {can('cluster:operation:manage') && isCancellableOperationState(op.state) && (
+                          <button
+                            type="button"
+                            disabled={opActionBusyId === op.id}
+                            onClick={() => void handleCancelOp(op)}
+                            className="inline-flex items-center gap-1 rounded border border-red-200 px-2 py-1 text-[11px] text-[#EF4444] dark:border-red-900/60"
+                          >
+                            <XCircle className="h-3 w-3" /> Cancel
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         )}
       </Card>

@@ -3,6 +3,7 @@ package api_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -89,16 +90,31 @@ func runClusterAPIIntegrationSuite(t *testing.T, h http.Handler, d *db.DB) {
 	}
 
 	// Register Owner A & Owner B, create Org A & Org B, Projects, Environments.
-	tokA, _ := registerAndGetToken(t, h, "owner-a-c44@kv.io", "Owner A")
-	tokB, _ := registerAndGetToken(t, h, "owner-b-c44@kv.io", "Owner B")
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	ownerAEmail := "owner-a-" + suffix + "@kv.io"
+	ownerBEmail := "owner-b-" + suffix + "@kv.io"
+	roEmail := "ro-" + suffix + "@kv.io"
+	tokA, _ := registerAndGetToken(t, h, ownerAEmail, "Owner A")
+	tokB, _ := registerAndGetToken(t, h, ownerBEmail, "Owner B")
 
-	orgARes := doJSON(t, h, http.MethodPost, "/api/v2/orgs", tokA, `{"name":"Org A44","slug":"org-a44"}`)
+	orgARes := doJSON(t, h, http.MethodPost, "/api/v2/orgs", tokA, fmt.Sprintf(`{"name":"Org A44","slug":"org-a-%s"}`, suffix))
 	var orgA repository.Organization
 	_ = json.Unmarshal(orgARes.Body.Bytes(), &orgA)
 
-	orgBRes := doJSON(t, h, http.MethodPost, "/api/v2/orgs", tokB, `{"name":"Org B44","slug":"org-b44"}`)
+	orgBRes := doJSON(t, h, http.MethodPost, "/api/v2/orgs", tokB, fmt.Sprintf(`{"name":"Org B44","slug":"org-b-%s"}`, suffix))
 	var orgB repository.Organization
 	_ = json.Unmarshal(orgBRes.Body.Bytes(), &orgB)
+	t.Cleanup(func() {
+		qOrg := `DELETE FROM organizations WHERE id = ?`
+		qUsr := `DELETE FROM users WHERE email IN (?, ?, ?)`
+		if d.Driver == config.DriverPostgres {
+			qOrg = `DELETE FROM organizations WHERE id = $1`
+			qUsr = `DELETE FROM users WHERE email IN ($1, $2, $3)`
+		}
+		_, _ = d.SQL.ExecContext(context.Background(), qOrg, orgA.ID)
+		_, _ = d.SQL.ExecContext(context.Background(), qOrg, orgB.ID)
+		_, _ = d.SQL.ExecContext(context.Background(), qUsr, ownerAEmail, ownerBEmail, roEmail)
+	})
 
 	projARes := doJSON(t, h, http.MethodPost, "/api/v2/orgs/"+orgA.ID+"/projects", tokA, `{"name":"Proj A","slug":"proj-a"}`)
 	var projA repository.Project
@@ -109,11 +125,11 @@ func runClusterAPIIntegrationSuite(t *testing.T, h http.Handler, d *db.DB) {
 	_ = json.Unmarshal(envARes.Body.Bytes(), &envA)
 
 	// Add ReadOnly user to Org A.
-	_, uidRO := registerAndGetToken(t, h, "ro-c44@kv.io", "ReadOnly")
+	_, uidRO := registerAndGetToken(t, h, roEmail, "ReadOnly")
 	if _, err := d.UpsertOrgMembership(ctx, orgA.ID, uidRO, rbac.RoleReadOnly); err != nil {
 		t.Fatalf("UpsertOrgMembership RO: %v", err)
 	}
-	loginRO := doJSON(t, h, http.MethodPost, "/api/v2/auth/login", "", `{"email":"ro-c44@kv.io","password":"StrongPass123"}`)
+	loginRO := doJSON(t, h, http.MethodPost, "/api/v2/auth/login", "", fmt.Sprintf(`{"email":%q,"password":"StrongPass123"}`, roEmail))
 	var roAuth struct {
 		AccessToken string `json:"access_token"`
 	}

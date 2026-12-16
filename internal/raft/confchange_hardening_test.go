@@ -257,3 +257,61 @@ func TestJointQuorumIgnoresLearnersAndPromotionRequiresCatchUp(t *testing.T) {
 	_ = time.Millisecond
 	n.mu.Unlock()
 }
+
+func TestStatusSnapshotReplicationProgressRoleGating(t *testing.T) {
+	// Empty-membership (join-mode) node never reports leader replication progress.
+	emptyNode, _ := newUnitNode(t, 9, t.TempDir(), NewConfiguration(map[NodeID]string{}))
+	if got := emptyNode.StatusSnapshot().ReplicationProgress; got != nil {
+		t.Fatalf("expected nil ReplicationProgress on empty config, got %+v", got)
+	}
+
+	// Learner node never reports leader replication progress.
+	learnerCfg := Configuration{
+		Voters:   map[NodeID]string{1: "a:1"},
+		Learners: map[NodeID]string{2: "a:2"},
+	}
+	learnerNode, _ := newUnitNode(t, 2, t.TempDir(), learnerCfg)
+	if got := learnerNode.StatusSnapshot().ReplicationProgress; got != nil {
+		t.Fatalf("expected nil ReplicationProgress on learner node, got %+v", got)
+	}
+
+	// Leader reports ReplicationProgress for voters and learners, and clears on step-down.
+	n, _ := newUnitNode(t, 1, t.TempDir(), Configuration{
+		Voters:   map[NodeID]string{1: "a:1", 2: "a:2"},
+		Learners: map[NodeID]string{3: "a:3"},
+	})
+	n.mu.Lock()
+	n.role = Leader
+	n.currentTerm = 2
+	n.entries = []LogEntry{
+		{Term: 2, Index: 1, Type: EntryNoOp},
+		{Term: 2, Index: 2, Type: EntryNormal, Data: []byte("k")},
+	}
+	n.matchIndex[2] = 1
+	n.nextIndex[2] = 2
+	n.matchIndex[3] = 0
+	n.nextIndex[3] = 1
+	n.mu.Unlock()
+
+	st := n.StatusSnapshot()
+	if len(st.ReplicationProgress) != 3 {
+		t.Fatalf("expected 3 progress entries on leader, got %+v", st.ReplicationProgress)
+	}
+	if st.ReplicationProgress[1].MatchIndex != 2 || st.ReplicationProgress[1].NextIndex != 3 {
+		t.Fatalf("unexpected self progress on leader: %+v", st.ReplicationProgress[1])
+	}
+	if st.ReplicationProgress[2].MatchIndex != 1 || st.ReplicationProgress[2].NextIndex != 2 {
+		t.Fatalf("unexpected voter 2 progress on leader: %+v", st.ReplicationProgress[2])
+	}
+	if st.ReplicationProgress[3].MatchIndex != 0 || st.ReplicationProgress[3].NextIndex != 1 {
+		t.Fatalf("unexpected learner 3 progress on leader: %+v", st.ReplicationProgress[3])
+	}
+
+	// Leadership transition to follower must not expose stale leader progress.
+	n.mu.Lock()
+	n.becomeFollowerLocked(3)
+	n.mu.Unlock()
+	if got := n.StatusSnapshot().ReplicationProgress; got != nil {
+		t.Fatalf("expected nil ReplicationProgress after stepping down to follower, got %+v", got)
+	}
+}

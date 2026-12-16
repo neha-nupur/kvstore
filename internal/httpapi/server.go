@@ -12,12 +12,15 @@ package httpapi
 
 import (
 	"context"
+	"crypto/tls"
+	"errors"
 	"net"
 	"net/http"
 	"sync"
 	"time"
 
 	"kvstore/internal/ai"
+	"kvstore/internal/dpauth"
 	"kvstore/internal/metrics"
 	"kvstore/internal/raft"
 	"kvstore/internal/storage"
@@ -62,37 +65,66 @@ type Config struct {
 	// AdminAllowInsecureHTTP permits plain HTTP admin requests from non-loopback
 	// addresses (for controlled lab/container testing only).
 	AdminAllowInsecureHTTP bool
+
+	// ClientAuth enforces scoped offline authentication for Data Plane client
+	// and monitoring endpoints when non-nil (or when RequireClientAuth is true).
+	// Completely separate from AdminSecret HMAC authentication.
+	ClientAuth              *dpauth.Verifier
+	RequireClientAuth       bool
+	ClientAllowInsecureHTTP bool
+	ClientAuthAuthority     *dpauth.Authority
+	PeerStatusToken         string
+	ExplorerCursorSecret    string
+	ExplorerRateLimitPerMin int
+	ShardID                 string
+
+	// TLSConfig enables HTTPS on the HTTP API server when non-nil.
+	TLSConfig *tls.Config
 }
 
 // Server is one node's HTTP surface: REST API, SSE hub, and dashboard.
 type Server struct {
-	cfg    Config
-	hub    *sseHub
-	mux    *http.ServeMux
-	http   *http.Server
-	nonces *adminNonceCache
-	confMu sync.Mutex
+	cfg         Config
+	hub         *sseHub
+	mux         *http.ServeMux
+	http        *http.Server
+	nonces      *adminNonceCache
+	dataLimiter *dataRateLimiter
+	cursorKey   string
+	confMu      sync.Mutex
 
 	adapter *adapter // implements ai.Executor + ai.StatsProvider
 
 	listener net.Listener
 	stopTick chan struct{}
+	stopOnce sync.Once
 }
 
 func NewServer(cfg Config) *Server {
 	if cfg.HTTPClient == nil {
-		cfg.HTTPClient = &http.Client{Timeout: 1500 * time.Millisecond}
+		cfg.HTTPClient = &http.Client{
+			Timeout: 1500 * time.Millisecond,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 	}
 	if cfg.Metrics == nil {
 		cfg.Metrics = metrics.NewRegistry()
 	}
 
+	rateCap := cfg.ExplorerRateLimitPerMin
+	if rateCap <= 0 {
+		rateCap = defaultDataRateLimitPerMin
+	}
 	s := &Server{
-		cfg:      cfg,
-		hub:      newSSEHub(),
-		mux:      http.NewServeMux(),
-		nonces:   newAdminNonceCache(),
-		stopTick: make(chan struct{}),
+		cfg:         cfg,
+		hub:         newSSEHub(),
+		mux:         http.NewServeMux(),
+		nonces:      newAdminNonceCache(),
+		dataLimiter: newDataRateLimiter(rateCap, time.Minute),
+		cursorKey:   deriveDataCursorKey(cfg.ExplorerCursorSecret),
+		stopTick:    make(chan struct{}),
 	}
 	s.adapter = newAdapter(cfg)
 	s.routes()
@@ -115,47 +147,68 @@ func (s *Server) StatsProvider() ai.StatsProvider { return s.adapter }
 func (s *Server) Executor() ai.Executor { return s.adapter }
 
 func (s *Server) routes() {
-	// KV
-	s.mux.HandleFunc("/api/v1/kv/", s.withMiddleware("kv", s.handleKV))
-	s.mux.HandleFunc("/api/v1/txn", s.withMiddleware("txn", s.handleTxn))
-	s.mux.HandleFunc("/api/v1/keys", s.withMiddleware("keys", s.handleKeys))
+	// Public probe (minimal non-sensitive health indicator only)
+	s.mux.HandleFunc("/api/v1/health", s.withMiddleware("health", s.handleHealth))
 
-	// Status / metrics
-	s.mux.HandleFunc("/api/v1/status", s.withMiddleware("status", s.handleStatus))
-	s.mux.HandleFunc("/api/v1/metrics", s.withMiddleware("metrics_prom", s.handleMetricsProm))
-	s.mux.HandleFunc("/api/v1/metrics.json", s.withMiddleware("metrics_json", s.handleMetricsJSON))
+	// KV (authenticated read-only / read-write when client auth enabled)
+	s.mux.HandleFunc("/api/v1/kv/", s.withMiddleware("kv", s.requireKVAuth(s.handleKV)))
+	s.mux.HandleFunc("/api/v1/txn", s.withMiddleware("txn", s.requireClientScope(dpauth.ScopeKVWrite, s.handleTxn)))
+	s.mux.HandleFunc("/api/v1/keys", s.withMiddleware("keys", s.requireClientScope(dpauth.ScopeKVRead, s.handleKeys)))
 
-	// AI
-	s.mux.HandleFunc("/api/v1/ai/insights", s.withMiddleware("ai_insights", s.handleAIInsights))
-	s.mux.HandleFunc("/api/v1/ai/recommendation", s.withMiddleware("ai_recommendation", s.handleAIRecommendation))
-	s.mux.HandleFunc("/api/v1/ai/tuning", s.withMiddleware("ai_tuning", s.handleAITuning))
-	s.mux.HandleFunc("/api/v1/ai/anomalies", s.withMiddleware("ai_anomalies", s.handleAIAnomalies))
-	s.mux.HandleFunc("/api/v1/ai/forecast", s.withMiddleware("ai_forecast", s.handleAIForecast))
-	s.mux.HandleFunc("/api/v1/ai/query", s.withMiddleware("ai_query", s.handleAIQuery))
-	s.mux.HandleFunc("/api/v1/ai/usage", s.withMiddleware("ai_usage", s.handleAIUsage))
+	// Data Explorer (bounded read-only key/value/MVCC/TTL/txn inspection)
+	s.mux.HandleFunc("/api/v1/data/", s.withMiddleware("data_explorer", s.handleDataRouter))
+
+	// Status / metrics (authenticated read-only when client auth enabled)
+	s.mux.HandleFunc("/api/v1/status", s.withMiddleware("status", s.requireClientScope(dpauth.ScopeStatusRead, s.handleStatus)))
+	s.mux.HandleFunc("/api/v1/metrics", s.withMiddleware("metrics_prom", s.requireClientScope(dpauth.ScopeMetricsRead, s.handleMetricsProm)))
+	s.mux.HandleFunc("/api/v1/metrics.json", s.withMiddleware("metrics_json", s.requireClientScope(dpauth.ScopeMetricsRead, s.handleMetricsJSON)))
+
+	// AI (read-only vs query vs HMAC-protected administrative transfer)
+	s.mux.HandleFunc("/api/v1/ai/insights", s.withMiddleware("ai_insights", s.requireClientScope(dpauth.ScopeAIRead, s.handleAIInsights)))
+	s.mux.HandleFunc("/api/v1/ai/recommendation", s.withMiddleware("ai_recommendation", s.requireClientScope(dpauth.ScopeAIRead, s.handleAIRecommendation)))
+	s.mux.HandleFunc("/api/v1/ai/tuning", s.withMiddleware("ai_tuning", s.requireClientScope(dpauth.ScopeAIRead, s.handleAITuning)))
+	s.mux.HandleFunc("/api/v1/ai/anomalies", s.withMiddleware("ai_anomalies", s.requireClientScope(dpauth.ScopeAIRead, s.handleAIAnomalies)))
+	s.mux.HandleFunc("/api/v1/ai/forecast", s.withMiddleware("ai_forecast", s.requireClientScope(dpauth.ScopeAIRead, s.handleAIForecast)))
+	s.mux.HandleFunc("/api/v1/ai/query", s.withMiddleware("ai_query", s.requireClientScope(dpauth.ScopeAIQuery, s.handleAIQuery)))
+	s.mux.HandleFunc("/api/v1/ai/usage", s.withMiddleware("ai_usage", s.requireClientScope(dpauth.ScopeAIRead, s.handleAIUsage)))
 	s.mux.HandleFunc("/api/v1/ai/transfer", s.withMiddleware("ai_transfer", s.requireAdminAuth(s.handleLeadershipTransfer)))
 
-	// Cluster administration (authenticated)
+	// Cluster administration (always HMAC-authenticated)
 	s.mux.HandleFunc("/api/v1/cluster/", s.withMiddleware("cluster_admin", s.requireAdminAuth(s.handleClusterAdmin)))
 
 	// Live stream
-	s.mux.HandleFunc("/api/v1/events", s.hub.ServeHTTP)
+	s.mux.HandleFunc("/api/v1/events", s.requireClientScope(dpauth.ScopeEventsRead, s.hub.ServeHTTP))
 
-	// Dashboard
+	// Dashboard (public static UI shell; holds no secrets)
 	s.registerWebUI()
 }
 
 // Start begins serving HTTP and the background tick that feeds the SSE
 // hub. Non-blocking; call Stop to shut down.
 func (s *Server) Start() error {
+	var tlsCfg *tls.Config
+	if s.cfg.TLSConfig != nil {
+		if len(s.cfg.TLSConfig.Certificates) == 0 && s.cfg.TLSConfig.GetCertificate == nil {
+			return errors.New("httpapi: TLSConfig has no server certificate")
+		}
+		tlsCfg = s.cfg.TLSConfig.Clone()
+		if tlsCfg.MinVersion == 0 {
+			tlsCfg.MinVersion = tls.VersionTLS12
+		}
+	}
 	ln, err := net.Listen("tcp", s.cfg.Listen)
 	if err != nil {
 		return err
 	}
 	s.listener = ln
+	serveLn := ln
+	if tlsCfg != nil {
+		s.http.TLSConfig = tlsCfg
+		serveLn = tls.NewListener(ln, tlsCfg)
+	}
 	go s.tickLoop()
 	go func() {
-		_ = s.http.Serve(ln)
+		_ = s.http.Serve(serveLn)
 	}()
 	return nil
 }
@@ -170,11 +223,21 @@ func (s *Server) Addr() string {
 }
 
 func (s *Server) Stop() error {
-	close(s.stopTick)
-	s.hub.CloseAll()
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	return s.http.Shutdown(ctx)
+	return s.StopWithContext(ctx)
+}
+
+// StopWithContext shuts down background ticks, SSE clients, and the HTTP listener
+// allowing in-flight requests up to ctx deadline.
+func (s *Server) StopWithContext(ctx context.Context) error {
+	var err error
+	s.stopOnce.Do(func() {
+		close(s.stopTick)
+		s.hub.CloseAll()
+		err = s.http.Shutdown(ctx)
+	})
+	return err
 }
 
 // tickLoop periodically broadcasts a fresh metrics/status snapshot over

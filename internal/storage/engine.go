@@ -11,6 +11,7 @@ import (
 	"kvstore/internal/hlc"
 	"kvstore/internal/mvcc"
 	"kvstore/internal/raft"
+	"kvstore/internal/shard"
 )
 
 type Engine struct {
@@ -36,6 +37,23 @@ func NewEngine(clock *hlc.Clock) *Engine {
 
 func (e *Engine) SetNode(n *raft.Node) {
 	e.node = n
+	if n != nil && e.clock != nil {
+		n.SetClock(e.clock)
+	}
+}
+
+// Clock returns the storage engine's Hybrid Logical Clock.
+func (e *Engine) Clock() *hlc.Clock {
+	return e.clock
+}
+
+// ObserveRemoteHLC validates a remote HLC timestamp and advances the local
+// engine clock without altering committed MVCC state.
+func (e *Engine) ObserveRemoteHLC(remote hlc.Timestamp) (hlc.Timestamp, error) {
+	if e.clock == nil || remote.IsZero() {
+		return hlc.Zero, nil
+	}
+	return e.clock.ObserveRemote(remote)
 }
 
 // opKind discriminates the raft log entries this state machine applies.
@@ -53,6 +71,9 @@ const (
 	opPrepare
 	opCommitPrepared
 	opAbortPrepared
+	opImportPartition
+	opSetFence
+	opPurgePartition
 )
 
 // raftEntry is the single envelope type gob-encoded into every raft log
@@ -71,12 +92,25 @@ type raftEntry struct {
 	// opCommitPrepared / opAbortPrepared
 	ResolveTxnID    uint64
 	ResolveCommitTs hlc.Timestamp
+
+	// opImportPartition
+	ImportKeys    []mvcc.PartitionKeyData
+	ImportIntents []mvcc.Intent
+	ImportApplied map[uint64]hlc.Timestamp
+
+	// opSetFence
+	FenceMigrationID string
+	FenceSpec        shard.PartitionSpec
+
+	// opPurgePartition
+	PurgeSpec shard.PartitionSpec
 }
 
 // PrepareOutcome is opPrepare's apply result.
 type PrepareOutcome struct {
-	Prepared     bool
-	ConflictKeys []string
+	Prepared          bool
+	ConflictKeys      []string
+	FencedByMigration string
 }
 
 // ackOutcome is opAbortPrepared's apply result — there's nothing to report
@@ -103,6 +137,13 @@ func (e *Engine) Apply(entry raft.LogEntry) ([]byte, error) {
 		return gobEncode(outcome)
 
 	case opPrepare:
+		keys := make([]string, len(re.PrepareWrites))
+		for i, w := range re.PrepareWrites {
+			keys[i] = w.Key
+		}
+		if migID, fenced := e.store.CheckFenced(keys); fenced {
+			return gobEncode(PrepareOutcome{Prepared: false, ConflictKeys: keys, FencedByMigration: migID})
+		}
 		ok, conflicts := e.store.PrepareTxn(re.PrepareTxnID, re.PrepareBeginTs, re.PrepareWrites)
 		return gobEncode(PrepareOutcome{Prepared: ok, ConflictKeys: conflicts})
 
@@ -120,10 +161,29 @@ func (e *Engine) Apply(entry raft.LogEntry) ([]byte, error) {
 		e.store.AbortPrepared(re.ResolveTxnID)
 		return gobEncode(ackOutcome{OK: true})
 
+	case opImportPartition:
+		impKeys, _ := e.store.ImportPartition(re.ImportKeys, re.ImportIntents, re.ImportApplied)
+		for _, pk := range re.ImportKeys {
+			if len(pk.Versions) > 0 {
+				e.advanceClock(pk.Versions[len(pk.Versions)-1].Ts)
+			}
+		}
+		return gobEncode(importOutcome{ImportedKeys: impKeys})
+
+	case opSetFence:
+		e.store.SetPartitionFence(re.FenceMigrationID, re.FenceSpec)
+		return gobEncode(ackOutcome{OK: true})
+
+	case opPurgePartition:
+		removed := e.store.PurgePartition(re.PurgeSpec)
+		return gobEncode(importOutcome{ImportedKeys: removed})
+
 	default:
 		return nil, fmt.Errorf("storage: unknown raft entry kind %d", re.Kind)
 	}
 }
+
+type importOutcome struct{ ImportedKeys int }
 
 func (e *Engine) advanceClock(ts hlc.Timestamp) {
 	if e.clock != nil && !ts.Equal(hlc.Zero) {
@@ -135,12 +195,38 @@ func (e *Engine) Snapshot() ([]byte, error) {
 	return e.store.Snapshot()
 }
 
+// Restore restores the MVCC snapshot and advances HLC to preserve causal ordering.
 func (e *Engine) Restore(data []byte) error {
 	if err := e.store.Restore(data); err != nil {
 		return err
 	}
 	e.advanceClock(e.store.MaxCommittedTs())
 	return nil
+}
+
+// TransactionMetaSummary returns committed and prepared-intent counts for backup metadata.
+func (e *Engine) TransactionMetaSummary() (pendingIntents int, appliedTxns int, maxCommittedTs hlc.Timestamp) {
+	return e.store.PendingIntents(), e.store.AppliedTxnsCount(), e.store.MaxCommittedTs()
+}
+
+// ExtractEntryCommitTs inspects a Normal Raft log entry to extract its committed
+// HLC timestamp (for opCommit and opCommitPrepared) for WAL archival & PITR bounds.
+func ExtractEntryCommitTs(entry raft.LogEntry) (hlc.Timestamp, bool) {
+	if entry.Type != raft.EntryNormal || len(entry.Data) == 0 {
+		return hlc.Zero, false
+	}
+	var re raftEntry
+	if err := gobDecode(entry.Data, &re); err != nil {
+		return hlc.Zero, false
+	}
+	switch re.Kind {
+	case opCommit:
+		return re.Commit.CommitTs, !re.Commit.CommitTs.IsZero()
+	case opCommitPrepared:
+		return re.ResolveCommitTs, !re.ResolveCommitTs.IsZero()
+	default:
+		return hlc.Zero, false
+	}
 }
 
 func (e *Engine) StartBackgroundGC(interval time.Duration) {
@@ -238,6 +324,17 @@ func (e *ErrConflict) Error() string {
 	return fmt.Sprintf("mvcc: write-write conflict on keys %v", e.Keys)
 }
 
+// ErrFenced is returned when a write targets a key range that has been durably
+// fenced in Raft after migration cutover.
+type ErrFenced struct {
+	MigrationID string
+	Keys        []string
+}
+
+func (e *ErrFenced) Error() string {
+	return fmt.Sprintf("storage: range fenced after migration %s cutover (keys %v)", e.MigrationID, e.Keys)
+}
+
 type Txn struct {
 	engine  *Engine
 	id      uint64
@@ -295,6 +392,21 @@ func (t *Txn) Put(key string, value []byte) {
 	t.writes[key] = mvcc.WriteOp{Key: key, Value: value}
 }
 
+// PutWithExpiresAt stages a write with a deterministic Unix-nanosecond expiration timestamp.
+func (t *Txn) PutWithExpiresAt(key string, value []byte, expiresAtNs int64) {
+	t.reads[key] = struct{}{}
+	t.writes[key] = mvcc.WriteOp{Key: key, Value: value, ExpiresAtNs: expiresAtNs}
+}
+
+// PutWithTTL stages a write that expires after ttl relative to the transaction start clock.
+func (t *Txn) PutWithTTL(key string, value []byte, ttl time.Duration) {
+	var expNs int64
+	if ttl > 0 {
+		expNs = t.beginTs.Physical + int64(ttl)
+	}
+	t.PutWithExpiresAt(key, value, expNs)
+}
+
 func (t *Txn) Delete(key string) {
 	t.reads[key] = struct{}{}
 	t.writes[key] = mvcc.WriteOp{Key: key, Delete: true}
@@ -330,6 +442,9 @@ func (t *Txn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 		writes = append(writes, w)
 	}
 
+	if migID, fenced := t.engine.store.CheckFenced(writeKeys); fenced {
+		return hlc.Zero, &ErrFenced{MigrationID: migID, Keys: writeKeys}
+	}
 	if conflicts := t.engine.store.CheckConflicts(writeKeys, t.beginTs); len(conflicts) > 0 {
 		return hlc.Zero, &ErrConflict{Keys: conflicts}
 	}
@@ -361,6 +476,9 @@ func (t *Txn) Commit(ctx context.Context) (hlc.Timestamp, error) {
 		return hlc.Zero, err
 	}
 	if !outcome.Committed {
+		if outcome.FencedByMigration != "" {
+			return hlc.Zero, &ErrFenced{MigrationID: outcome.FencedByMigration, Keys: outcome.ConflictKeys}
+		}
 		return hlc.Zero, &ErrConflict{Keys: outcome.ConflictKeys}
 	}
 	return outcome.AppliedCommit, nil
@@ -411,7 +529,153 @@ func (e *Engine) PrepareTxn(ctx context.Context, txnID uint64, writes []mvcc.Wri
 	if err := gobDecode(result, &out); err != nil {
 		return false, nil, err
 	}
+	if out.FencedByMigration != "" {
+		return false, out.ConflictKeys, &ErrFenced{MigrationID: out.FencedByMigration, Keys: out.ConflictKeys}
+	}
 	return out.Prepared, out.ConflictKeys, nil
+}
+
+// ProposeImportPartition durably replicates and applies migrated MVCC key versions,
+// pending intents, and applied-txn dedup records through Raft consensus.
+func (e *Engine) ProposeImportPartition(ctx context.Context, keys []mvcc.PartitionKeyData, intents []mvcc.Intent, applied map[uint64]hlc.Timestamp) (int, error) {
+	if e.node == nil {
+		return 0, fmt.Errorf("storage: engine not attached to a raft node")
+	}
+	data, err := gobEncode(raftEntry{
+		Kind:          opImportPartition,
+		ImportKeys:    keys,
+		ImportIntents: intents,
+		ImportApplied: applied,
+	})
+	if err != nil {
+		return 0, err
+	}
+	result, err := e.node.Propose(ctx, data)
+	if err != nil {
+		return 0, err
+	}
+	var out importOutcome
+	if err := gobDecode(result, &out); err != nil {
+		return 0, err
+	}
+	return out.ImportedKeys, nil
+}
+
+// ProposeSetPartitionFence commits a durable partition fence through Raft so
+// all replicas reject stale writes targeting spec after cutover.
+func (e *Engine) ProposeSetPartitionFence(ctx context.Context, migrationID string, spec shard.PartitionSpec) error {
+	if e.node == nil {
+		return fmt.Errorf("storage: engine not attached to a raft node")
+	}
+	data, err := gobEncode(raftEntry{
+		Kind:             opSetFence,
+		FenceMigrationID: migrationID,
+		FenceSpec:        spec,
+	})
+	if err != nil {
+		return err
+	}
+	_, err = e.node.Propose(ctx, data)
+	return err
+}
+
+// ProposePurgePartition removes obsolete migrated keys through Raft consensus
+// after cutover and verification complete. Active partition fences are preserved.
+func (e *Engine) ProposePurgePartition(ctx context.Context, spec shard.PartitionSpec) (int, error) {
+	if e.node == nil {
+		return 0, fmt.Errorf("storage: engine not attached to a raft node")
+	}
+	data, err := gobEncode(raftEntry{
+		Kind:      opPurgePartition,
+		PurgeSpec: spec,
+	})
+	if err != nil {
+		return 0, err
+	}
+	result, err := e.node.Propose(ctx, data)
+	if err != nil {
+		return 0, err
+	}
+	var out importOutcome
+	if err := gobDecode(result, &out); err != nil {
+		return 0, err
+	}
+	return out.ImportedKeys, nil
+}
+
+// ReplayMatchedEntries filters committed source WAL entries for keys belonging to
+// spec and proposes them onto this destination shard's Raft log idempotently.
+func (e *Engine) ReplayMatchedEntries(ctx context.Context, spec shard.PartitionSpec, entries []raft.LogEntry) (int, error) {
+	if e.node == nil {
+		return 0, fmt.Errorf("storage: engine not attached to a raft node")
+	}
+	replayed := 0
+	for _, entry := range entries {
+		if entry.Type != raft.EntryNormal || len(entry.Data) == 0 {
+			continue
+		}
+		var re raftEntry
+		if err := gobDecode(entry.Data, &re); err != nil {
+			continue
+		}
+		switch re.Kind {
+		case opCommit:
+			var matched []mvcc.WriteOp
+			for _, w := range re.Commit.Writes {
+				if spec.MatchesKey(w.Key) {
+					matched = append(matched, w)
+				}
+			}
+			if len(matched) == 0 {
+				continue
+			}
+			// Replicate filtered committed versions as an idempotent import so BeginTs/ReadSet
+			// from another shard's pre-cutover state cannot spuriously conflict during catch-up.
+			pks := make([]mvcc.PartitionKeyData, 0, len(matched))
+			for _, w := range matched {
+				pks = append(pks, mvcc.PartitionKeyData{
+					Key: w.Key,
+					Versions: []mvcc.Version{{
+						Value:   w.Value,
+						Ts:      re.Commit.CommitTs,
+						TxnID:   re.Commit.TxnID,
+						Deleted: w.Delete,
+					}},
+				})
+			}
+			if _, err := e.ProposeImportPartition(ctx, pks, nil, map[uint64]hlc.Timestamp{re.Commit.TxnID: re.Commit.CommitTs}); err != nil {
+				return replayed, err
+			}
+			replayed++
+
+		case opPrepare, opCommitPrepared, opAbortPrepared:
+			data, err := gobEncode(re)
+			if err != nil {
+				return replayed, err
+			}
+			if re.Kind == opPrepare {
+				var matched []mvcc.WriteOp
+				for _, w := range re.PrepareWrites {
+					if spec.MatchesKey(w.Key) {
+						matched = append(matched, w)
+					}
+				}
+				if len(matched) == 0 {
+					continue
+				}
+				re.PrepareWrites = matched
+				data, err = gobEncode(re)
+				if err != nil {
+					return replayed, err
+				}
+			}
+			if _, err := e.node.Propose(ctx, data); err != nil {
+				return replayed, err
+			}
+			replayed++
+		}
+	}
+	return replayed, nil
 }
 
 // CommitPreparedTxn resolves a previously prepared intent to "committed,"

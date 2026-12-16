@@ -157,6 +157,25 @@
   .keys-list .row { display: flex; justify-content: space-between; gap: 8px; padding: 4px 0; border-bottom: 1px solid var(--line); }
   .keys-list .k { color: var(--teal); }
   .keys-list .v { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  .modal-backdrop {
+    position: fixed; inset: 0; background: rgba(6, 10, 18, 0.78);
+    display: none; align-items: center; justify-content: center; z-index: 50; padding: 16px;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal-card {
+    width: 100%; max-width: 420px; background: var(--panel); border: 1px solid var(--line);
+    border-radius: 10px; padding: 18px; box-shadow: 0 20px 50px rgba(0, 0, 0, 0.5);
+  }
+  .modal-card h3 { margin: 0 0 8px; font-size: 14px; color: var(--text); }
+  .modal-card p { margin: 0 0 12px; font-size: 12.5px; color: var(--muted); }
+  .modal-card input[type=password] {
+    width: 100%; background: var(--panel-2); border: 1px solid var(--line); border-radius: 6px;
+    color: var(--text); padding: 8px 10px; font-family: var(--mono); font-size: 13px; margin-bottom: 10px;
+  }
+  .modal-card input[type=password]:focus { outline: none; border-color: var(--indigo); }
+  .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 8px; }
+  .modal-err { color: var(--coral); font-size: 12px; margin-bottom: 8px; min-height: 16px; }
 </style>
 </head>
 <body>
@@ -238,6 +257,19 @@
     </div>
   </div>
 </main>
+
+<div class="modal-backdrop" id="transferAuthModal" role="dialog" aria-modal="true" aria-labelledby="transferModalTitle">
+  <div class="modal-card">
+    <h3 id="transferModalTitle">Authenticate Leadership Transfer</h3>
+    <p id="transferModalDesc">Enter the cluster admin secret to sign this transfer request locally with HMAC-SHA256. The secret stays in browser memory only while this dialog is active.</p>
+    <input type="password" id="adminSecretInput" autocomplete="off" spellcheck="false" placeholder="KVNODE_ADMIN_SECRET">
+    <div class="modal-err" id="transferModalErr"></div>
+    <div class="modal-actions">
+      <button type="button" class="ghost" onclick="closeTransferModal()">Cancel</button>
+      <button type="button" id="transferConfirmBtn" onclick="submitSignedTransfer()">Confirm &amp; Sign Transfer</button>
+    </div>
+  </div>
+</div>
 
 <script>
 const H = { latency: [], ops: [], err: [] };
@@ -417,23 +449,123 @@ function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
 
-async function transferLeadership(target) {
+let pendingTransferTarget = null;
+let sessionAdminSecret = '';
+
+function clearTransferAuthState() {
+  sessionAdminSecret = '';
+  pendingTransferTarget = null;
+  const input = document.getElementById('adminSecretInput');
+  if (input) input.value = '';
+  const errEl = document.getElementById('transferModalErr');
+  if (errEl) errEl.textContent = '';
+}
+
+function closeTransferModal() {
+  clearTransferAuthState();
+  const modal = document.getElementById('transferAuthModal');
+  if (modal && modal.classList) modal.classList.remove('open');
+}
+
+function toHex(buf) {
+  return Array.from(new Uint8Array(buf), b => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function signAdminHeaders(secret, method, path, bodyText) {
+  const webCrypto = globalThis.crypto;
+  if (!webCrypto || !webCrypto.subtle || !webCrypto.getRandomValues) {
+    throw new Error('Web Crypto HMAC-SHA256 signing requires HTTPS or localhost');
+  }
+  const enc = new TextEncoder();
+  const nonceBytes = new Uint8Array(16);
+  webCrypto.getRandomValues(nonceBytes);
+  const nonce = toHex(nonceBytes);
+  const ts = String(Math.floor(Date.now() / 1000));
+  const bodyDigest = await webCrypto.subtle.digest('SHA-256', enc.encode(bodyText));
+  const canonical = method.toUpperCase() + '\n' + path + '\n' + ts + '\n' + nonce + '\n' + toHex(bodyDigest);
+  const hmacKey = await webCrypto.subtle.importKey(
+    'raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']
+  );
+  const sigBuf = await webCrypto.subtle.sign('HMAC', hmacKey, enc.encode(canonical));
+  return {
+    'Content-Type': 'application/json',
+    'X-KV-Timestamp': ts,
+    'X-KV-Nonce': nonce,
+    'X-KV-Signature': toHex(sigBuf)
+  };
+}
+
+function formatTransferError(status, data, fallback) {
+  if (status === 401) return 'authentication failed (check admin secret and system clock)';
+  if (status === 403) return 'forbidden: TLS (HTTPS) is required for non-loopback admin requests';
+  if (status === 503) return 'cluster admin authentication is not configured on this node';
+  return (data && data.error) || fallback || ('HTTP ' + status);
+}
+
+function transferLeadership(target) {
+  clearTransferAuthState();
+  pendingTransferTarget = target;
+  const desc = document.getElementById('transferModalDesc');
+  if (desc) {
+    desc.textContent = 'Enter the cluster admin secret to sign leadership transfer to node ' + target + ' locally with HMAC-SHA256. The secret is kept only in memory and cleared when closed.';
+  }
+  const modal = document.getElementById('transferAuthModal');
+  if (modal && modal.classList) modal.classList.add('open');
+  const input = document.getElementById('adminSecretInput');
+  if (input && typeof input.focus === 'function') input.focus();
+}
+
+async function submitSignedTransfer() {
   const box = document.getElementById('advisorBox');
+  const errEl = document.getElementById('transferModalErr');
+  const input = document.getElementById('adminSecretInput');
+  const btn = document.getElementById('transferConfirmBtn');
+  const target = pendingTransferTarget;
+  sessionAdminSecret = input ? input.value : '';
+  if (!target) {
+    closeTransferModal();
+    return;
+  }
+  if (!sessionAdminSecret) {
+    if (errEl) errEl.textContent = 'Admin secret is required to sign the request.';
+    return;
+  }
+  if (btn) btn.disabled = true;
+  if (errEl) errEl.textContent = '';
   try {
-    const res = await fetch('/api/v1/ai/transfer', {
-      method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({target})
+    const path = '/api/v1/ai/transfer';
+    const bodyText = JSON.stringify({target});
+    const headers = await signAdminHeaders(sessionAdminSecret, 'POST', path, bodyText);
+    sessionAdminSecret = '';
+    if (input) input.value = '';
+    const res = await fetch(path, {
+      method: 'POST',
+      headers,
+      body: bodyText
     });
-    const data = await res.json();
+    let data = {};
+    try { data = await res.json(); } catch (_) {}
     if (!res.ok) {
-      box.insertAdjacentHTML('afterbegin', `<div class="answer" style="border-color: var(--coral)">transfer failed: ${escapeHtml(data.error || res.statusText)}</div>`);
+      const msg = formatTransferError(res.status, data, res.statusText);
+      closeTransferModal();
+      box.insertAdjacentHTML('afterbegin', `<div class="answer" style="border-color: var(--coral)">transfer failed: ${escapeHtml(msg)}</div>`);
       return;
     }
-    box.insertAdjacentHTML('afterbegin', `<div class="answer" style="border-color: var(--teal)">transferred leadership to node ${data.new_leader}</div>`);
+    closeTransferModal();
+    box.insertAdjacentHTML('afterbegin', `<div class="answer" style="border-color: var(--teal)">transferred leadership to node ${escapeHtml(data.new_leader)}</div>`);
   } catch (e) {
+    sessionAdminSecret = '';
+    if (input) input.value = '';
+    closeTransferModal();
     box.insertAdjacentHTML('afterbegin', `<div class="answer" style="border-color: var(--coral)">request failed: ${escapeHtml(e.message)}</div>`);
+  } finally {
+    sessionAdminSecret = '';
+    if (btn) btn.disabled = false;
   }
 }
+
+window.addEventListener('pagehide', clearTransferAuthState);
+window.addEventListener('beforeunload', clearTransferAuthState);
 
 async function askQuery() {
   const input = document.getElementById('queryInput');

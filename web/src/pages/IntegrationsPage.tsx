@@ -4,22 +4,46 @@ import { APIKeyItem, createAPIKey, listAPIKeys, revokeAPIKey, rotateAPIKey } fro
 import { Badge, Card, EmptyState, ErrorBanner } from '../components/ui'
 import { useWorkspace } from '../context/WorkspaceContext'
 
-const AVAILABLE_SCOPES = [
-  'org:read',
-  'project:read',
-  'project:write',
-  'env:read',
-  'env:write',
-  'team:read',
-  'team:write',
-  'apikey:read',
+const SCOPE_GROUPS: { title: string; scopes: string[] }[] = [
+  {
+    title: 'Organization & Workspace',
+    scopes: ['org:read', 'project:read', 'project:write', 'env:read', 'env:write', 'team:read', 'team:write', 'apikey:read'],
+  },
+  {
+    title: 'Clusters & Nodes (Read-Only)',
+    scopes: ['cluster:read', 'cluster:health:read', 'cluster:quorum:validate', 'cluster:drift:read', 'cluster:operation:read', 'node:read'],
+  },
+  {
+    title: 'Operations & Mutations (Privileged)',
+    scopes: ['cluster:write', 'cluster:health:refresh', 'cluster:operation:manage', 'cluster:scale', 'cluster:archive', 'node:write', 'node:drain', 'dataplane:cred:read', 'dataplane:cred:manage'],
+  },
+  {
+    title: 'Backups & Disaster Recovery',
+    scopes: ['backup:read', 'backup:create', 'backup:verify', 'backup:policy:manage', 'backup:retention:manage', 'restore:read', 'restore:validate', 'restore:execute'],
+  },
+  {
+    title: 'Multi-Shard Topology & Rebalancing',
+    scopes: ['shard:read', 'shard:write', 'shard:plan', 'shard:rebalance', 'topology:read', 'topology:manage'],
+  },
+  {
+    title: 'Data Explorer & Export (Read-Only)',
+    scopes: ['data:read', 'data:keys:list', 'data:history:read', 'data:transactions:read', 'data:metadata:read', 'data:export'],
+  },
+  {
+    title: 'Telemetry & Alerting (Phase 10)',
+    scopes: ['telemetry:read', 'telemetry:query', 'telemetry:manage', 'alerts:read', 'alerts:manage', 'alerts:silence', 'notifications:manage'],
+  },
+  {
+    title: 'Federated Intelligence & RCA (Phase 11)',
+    scopes: ['analytics:read', 'intelligence:investigate', 'ai:query'],
+  },
 ]
 
 export function IntegrationsPage() {
   const { activeOrgId, activeOrg } = useWorkspace()
   const [keys, setKeys] = useState<APIKeyItem[]>([])
   const [name, setName] = useState('')
-  const [scopes, setScopes] = useState<string[]>(['project:read'])
+  const [scopes, setScopes] = useState<string[]>(['cluster:read', 'node:read'])
   const [expiresDays, setExpiresDays] = useState(30)
   const [oneTimeSecret, setOneTimeSecret] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -103,19 +127,26 @@ export function IntegrationsPage() {
               className="rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-900"
             />
           </div>
-          <div className="flex flex-wrap gap-2">
-            {AVAILABLE_SCOPES.map((sc) => (
-              <label key={sc} className="inline-flex items-center gap-1.5 rounded border border-slate-200 px-2.5 py-1 text-xs dark:border-slate-700">
-                <input
-                  type="checkbox"
-                  checked={scopes.includes(sc)}
-                  onChange={(e) => {
-                    if (e.target.checked) setScopes((prev) => [...prev, sc])
-                    else setScopes((prev) => prev.filter((x) => x !== sc))
-                  }}
-                />
-                <span className="font-mono">{sc}</span>
-              </label>
+          <div className="space-y-3">
+            {SCOPE_GROUPS.map((grp) => (
+              <div key={grp.title}>
+                <div className="mb-1.5 text-[11px] font-semibold text-slate-600 dark:text-slate-300">{grp.title}</div>
+                <div className="flex flex-wrap gap-2">
+                  {grp.scopes.map((sc) => (
+                    <label key={sc} className="inline-flex items-center gap-1.5 rounded border border-slate-200 px-2.5 py-1 text-xs dark:border-slate-700">
+                      <input
+                        type="checkbox"
+                        checked={scopes.includes(sc)}
+                        onChange={(e) => {
+                          if (e.target.checked) setScopes((prev) => [...prev, sc])
+                          else setScopes((prev) => prev.filter((x) => x !== sc))
+                        }}
+                      />
+                      <span className="font-mono">{sc}</span>
+                    </label>
+                  ))}
+                </div>
+              </div>
             ))}
           </div>
           <button type="submit" className="inline-flex items-center gap-1.5 rounded-lg bg-[#3978F6] px-4 py-2 text-xs font-medium text-white">

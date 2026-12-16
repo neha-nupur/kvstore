@@ -504,3 +504,27 @@ func TestHTTPLeadershipTransferRequiresAI(t *testing.T) {
 		t.Fatalf("status=%d, want 404 when AI is disabled", resp.StatusCode)
 	}
 }
+
+func TestHTTPDashboardDoesNotLeakAdminSecretOrPersistCredentials(t *testing.T) {
+	tc := bootTestCluster(t, true)
+	defer tc.shutdown()
+
+	resp, body := tc.get(t, "/dashboard")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("dashboard status=%d", resp.StatusCode)
+	}
+	html := string(body)
+	if strings.Contains(html, "test-admin-secret") {
+		t.Fatal("embedded dashboard leaked server AdminSecret")
+	}
+	for _, forbidden := range []string{"localStorage", "sessionStorage", "document.cookie"} {
+		if strings.Contains(html, forbidden) {
+			t.Fatalf("dashboard must not persist secrets in %s", forbidden)
+		}
+	}
+	for _, required := range []string{"X-KV-Timestamp", "X-KV-Nonce", "X-KV-Signature", "webCrypto.subtle", "clearTransferAuthState"} {
+		if !strings.Contains(html, required) {
+			t.Fatalf("dashboard missing expected HMAC auth integration element %q", required)
+		}
+	}
+}

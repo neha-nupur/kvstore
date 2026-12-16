@@ -164,92 +164,97 @@ func (d *DB) CreateCluster(ctx context.Context, orgID string, in repository.Crea
 		return repository.Cluster{}, err
 	}
 
-	tx, err := d.beginTx(ctx)
-	if err != nil {
-		return repository.Cluster{}, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	// Verify org -> project -> environment ownership chain atomically before quota check.
-	var verifiedEnvID string
-	err = tx.QueryRowContext(ctx, d.q(`
-		SELECT e.id
-		FROM environments e
-		JOIN projects p ON p.id = e.project_id
-		WHERE e.id = ? AND e.project_id = ? AND p.org_id = ? AND p.status <> 'archived'`),
-		in.EnvironmentID, in.ProjectID, orgID,
-	).Scan(&verifiedEnvID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return repository.Cluster{}, repository.ErrNotFound
-	}
-	if err != nil {
-		return repository.Cluster{}, err
-	}
-
-	// Lock org_quotas row inside the transaction to serialize concurrent cluster
-	// creations for this organization on PostgreSQL as well as SQLite.
-	var maxClusters int
-	err = tx.QueryRowContext(ctx, d.q(`
-		SELECT max_clusters FROM org_quotas WHERE org_id = ?`+d.forUpdateClause()),
-		orgID,
-	).Scan(&maxClusters)
-	if errors.Is(err, sql.ErrNoRows) {
-		return repository.Cluster{}, repository.ErrNotFound
-	}
-	if err != nil {
-		return repository.Cluster{}, err
-	}
-	var currentClusters int
-	if err := tx.QueryRowContext(ctx, d.q(`
-		SELECT COUNT(*) FROM clusters WHERE org_id = ? AND archived_at IS NULL`),
-		orgID,
-	).Scan(&currentClusters); err != nil {
-		return repository.Cluster{}, err
-	}
-	if currentClusters >= maxClusters {
-		return repository.Cluster{}, fmt.Errorf("%w: cluster limit (%d) reached", repository.ErrQuotaExceeded, maxClusters)
-	}
-
-	now := time.Now().UTC()
-	c := repository.Cluster{
-		ID:                newID("clu"),
-		OrgID:             orgID,
-		ProjectID:         in.ProjectID,
-		EnvironmentID:     verifiedEnvID,
-		Name:              name,
-		Slug:              slug,
-		Description:       strings.TrimSpace(in.Description),
-		Region:            region,
-		GatewayURL:        strings.TrimSpace(in.GatewayURL),
-		ReplicationFactor: rf,
-		Status:            "registered",
-		DesiredState:      desired,
-		ObservedState:     "unknown",
-		ConfigJSON:        cfgJSON,
-		CreatedAt:         now,
-		UpdatedAt:         now,
-	}
-
-	_, err = tx.ExecContext(ctx, d.q(`
-		INSERT INTO clusters (
-			id, org_id, project_id, environment_id, name, slug, description,
-			region, gateway_url, replication_factor, status, desired_state, observed_state,
-			config_json, last_error, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)`),
-		c.ID, c.OrgID, c.ProjectID, c.EnvironmentID, c.Name, c.Slug, c.Description,
-		c.Region, c.GatewayURL, c.ReplicationFactor, c.Status, c.DesiredState, c.ObservedState,
-		c.ConfigJSON, now, now,
-	)
-	if err != nil {
-		if isUniqueErr(err) {
-			return repository.Cluster{}, fmt.Errorf("%w: cluster slug %q already exists in this project", repository.ErrConflict, c.Slug)
+	var out repository.Cluster
+	err = runTxRetry(ctx, func() error {
+		tx, err := d.beginTx(ctx)
+		if err != nil {
+			return err
 		}
-		return repository.Cluster{}, err
-	}
-	if err := tx.Commit(); err != nil {
-		return repository.Cluster{}, err
-	}
-	return c, nil
+		defer func() { _ = tx.Rollback() }()
+
+		// Verify org -> project -> environment ownership chain atomically before quota check.
+		var verifiedEnvID string
+		err = tx.QueryRowContext(ctx, d.q(`
+			SELECT e.id
+			FROM environments e
+			JOIN projects p ON p.id = e.project_id
+			WHERE e.id = ? AND e.project_id = ? AND p.org_id = ? AND p.status <> 'archived'`),
+			in.EnvironmentID, in.ProjectID, orgID,
+		).Scan(&verifiedEnvID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return repository.ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+
+		// Lock org_quotas row inside the transaction to serialize concurrent cluster
+		// creations for this organization on PostgreSQL as well as SQLite.
+		var maxClusters int
+		err = tx.QueryRowContext(ctx, d.q(`
+			SELECT max_clusters FROM org_quotas WHERE org_id = ?`+d.forUpdateClause()),
+			orgID,
+		).Scan(&maxClusters)
+		if errors.Is(err, sql.ErrNoRows) {
+			return repository.ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		var currentClusters int
+		if err := tx.QueryRowContext(ctx, d.q(`
+			SELECT COUNT(*) FROM clusters WHERE org_id = ? AND archived_at IS NULL`),
+			orgID,
+		).Scan(&currentClusters); err != nil {
+			return err
+		}
+		if currentClusters >= maxClusters {
+			return fmt.Errorf("%w: cluster limit (%d) reached", repository.ErrQuotaExceeded, maxClusters)
+		}
+
+		now := time.Now().UTC()
+		c := repository.Cluster{
+			ID:                newID("clu"),
+			OrgID:             orgID,
+			ProjectID:         in.ProjectID,
+			EnvironmentID:     verifiedEnvID,
+			Name:              name,
+			Slug:              slug,
+			Description:       strings.TrimSpace(in.Description),
+			Region:            region,
+			GatewayURL:        strings.TrimSpace(in.GatewayURL),
+			ReplicationFactor: rf,
+			Status:            "registered",
+			DesiredState:      desired,
+			ObservedState:     "unknown",
+			ConfigJSON:        cfgJSON,
+			CreatedAt:         now,
+			UpdatedAt:         now,
+		}
+
+		_, err = tx.ExecContext(ctx, d.q(`
+			INSERT INTO clusters (
+				id, org_id, project_id, environment_id, name, slug, description,
+				region, gateway_url, replication_factor, status, desired_state, observed_state,
+				config_json, last_error, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)`),
+			c.ID, c.OrgID, c.ProjectID, c.EnvironmentID, c.Name, c.Slug, c.Description,
+			c.Region, c.GatewayURL, c.ReplicationFactor, c.Status, c.DesiredState, c.ObservedState,
+			c.ConfigJSON, now, now,
+		)
+		if err != nil {
+			if isUniqueErr(err) {
+				return fmt.Errorf("%w: cluster slug %q already exists in this project", repository.ErrConflict, c.Slug)
+			}
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		out = c
+		return nil
+	})
+	return out, err
 }
 
 func (d *DB) GetCluster(ctx context.Context, orgID, clusterID string) (repository.Cluster, error) {
@@ -492,84 +497,89 @@ func (d *DB) CreateClusterNode(ctx context.Context, orgID, clusterID string, in 
 		return repository.ClusterNode{}, err
 	}
 
-	tx, err := d.beginTx(ctx)
-	if err != nil {
-		return repository.ClusterNode{}, err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	// Lock org_quotas row inside the transaction to serialize concurrent node
-	// registrations for this organization on PostgreSQL as well as SQLite.
-	var maxNodes int
-	err = tx.QueryRowContext(ctx, d.q(`
-		SELECT max_nodes FROM org_quotas WHERE org_id = ?`+d.forUpdateClause()),
-		orgID,
-	).Scan(&maxNodes)
-	if errors.Is(err, sql.ErrNoRows) {
-		return repository.ClusterNode{}, repository.ErrNotFound
-	}
-	if err != nil {
-		return repository.ClusterNode{}, err
-	}
-	var currentNodes int
-	if err := tx.QueryRowContext(ctx, d.q(`
-		SELECT COUNT(*) FROM nodes n
-		JOIN clusters c ON c.id = n.cluster_id
-		WHERE c.org_id = ? AND c.archived_at IS NULL AND n.status <> 'removed'`),
-		orgID,
-	).Scan(&currentNodes); err != nil {
-		return repository.ClusterNode{}, err
-	}
-	if currentNodes >= maxNodes {
-		return repository.ClusterNode{}, fmt.Errorf("%w: node limit (%d) reached", repository.ErrQuotaExceeded, maxNodes)
-	}
-
-	var archived sql.NullTime
-	err = tx.QueryRowContext(ctx, d.q(`
-		SELECT archived_at FROM clusters WHERE id = ? AND org_id = ?`),
-		clusterID, orgID,
-	).Scan(&archived)
-	if errors.Is(err, sql.ErrNoRows) {
-		return repository.ClusterNode{}, repository.ErrNotFound
-	}
-	if err != nil {
-		return repository.ClusterNode{}, err
-	}
-	if archived.Valid {
-		return repository.ClusterNode{}, fmt.Errorf("%w: cannot add nodes to an archived cluster", repository.ErrPreconditionFailed)
-	}
-
-	now := time.Now().UTC()
-	n := repository.ClusterNode{
-		ID:         newID("nod"),
-		ClusterID:  clusterID,
-		RaftNodeID: in.RaftNodeID,
-		Name:       name,
-		TCPAddr:    tcpAddr,
-		HTTPAddr:   strings.TrimSpace(in.HTTPAddr),
-		Role:       role,
-		Status:     "registered",
-		CreatedAt:  now,
-		UpdatedAt:  now,
-	}
-	_, err = tx.ExecContext(ctx, d.q(`
-		INSERT INTO nodes (
-			id, cluster_id, raft_node_id, name, tcp_addr, http_addr,
-			role, status, last_error, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)`),
-		n.ID, n.ClusterID, n.RaftNodeID, n.Name, n.TCPAddr, n.HTTPAddr,
-		n.Role, n.Status, now, now,
-	)
-	if err != nil {
-		if isUniqueErr(err) {
-			return repository.ClusterNode{}, fmt.Errorf("%w: raft_node_id %d already exists in cluster", repository.ErrConflict, n.RaftNodeID)
+	var out repository.ClusterNode
+	err = runTxRetry(ctx, func() error {
+		tx, err := d.beginTx(ctx)
+		if err != nil {
+			return err
 		}
-		return repository.ClusterNode{}, err
-	}
-	if err := tx.Commit(); err != nil {
-		return repository.ClusterNode{}, err
-	}
-	return n, nil
+		defer func() { _ = tx.Rollback() }()
+
+		// Lock org_quotas row inside the transaction to serialize concurrent node
+		// registrations for this organization on PostgreSQL as well as SQLite.
+		var maxNodes int
+		err = tx.QueryRowContext(ctx, d.q(`
+			SELECT max_nodes FROM org_quotas WHERE org_id = ?`+d.forUpdateClause()),
+			orgID,
+		).Scan(&maxNodes)
+		if errors.Is(err, sql.ErrNoRows) {
+			return repository.ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		var currentNodes int
+		if err := tx.QueryRowContext(ctx, d.q(`
+			SELECT COUNT(*) FROM nodes n
+			JOIN clusters c ON c.id = n.cluster_id
+			WHERE c.org_id = ? AND c.archived_at IS NULL AND n.status <> 'removed'`),
+			orgID,
+		).Scan(&currentNodes); err != nil {
+			return err
+		}
+		if currentNodes >= maxNodes {
+			return fmt.Errorf("%w: node limit (%d) reached", repository.ErrQuotaExceeded, maxNodes)
+		}
+
+		var archived sql.NullTime
+		err = tx.QueryRowContext(ctx, d.q(`
+			SELECT archived_at FROM clusters WHERE id = ? AND org_id = ?`),
+			clusterID, orgID,
+		).Scan(&archived)
+		if errors.Is(err, sql.ErrNoRows) {
+			return repository.ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		if archived.Valid {
+			return fmt.Errorf("%w: cannot add nodes to an archived cluster", repository.ErrPreconditionFailed)
+		}
+
+		now := time.Now().UTC()
+		n := repository.ClusterNode{
+			ID:         newID("nod"),
+			ClusterID:  clusterID,
+			RaftNodeID: in.RaftNodeID,
+			Name:       name,
+			TCPAddr:    tcpAddr,
+			HTTPAddr:   strings.TrimSpace(in.HTTPAddr),
+			Role:       role,
+			Status:     "registered",
+			CreatedAt:  now,
+			UpdatedAt:  now,
+		}
+		_, err = tx.ExecContext(ctx, d.q(`
+			INSERT INTO nodes (
+				id, cluster_id, raft_node_id, name, tcp_addr, http_addr,
+				role, status, last_error, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?)`),
+			n.ID, n.ClusterID, n.RaftNodeID, n.Name, n.TCPAddr, n.HTTPAddr,
+			n.Role, n.Status, now, now,
+		)
+		if err != nil {
+			if isUniqueErr(err) {
+				return fmt.Errorf("%w: raft_node_id %d already exists in cluster", repository.ErrConflict, n.RaftNodeID)
+			}
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		out = n
+		return nil
+	})
+	return out, err
 }
 
 func (d *DB) GetClusterNode(ctx context.Context, orgID, clusterID, nodeID string) (repository.ClusterNode, error) {

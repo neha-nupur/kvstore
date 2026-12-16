@@ -85,6 +85,7 @@ export interface NodeHealth {
   reachable: boolean
   role: string
   is_voter: boolean
+  is_learner?: boolean
   term?: number
   leader?: number
   has_leader?: boolean
@@ -100,15 +101,209 @@ export interface NodeHealth {
   queue_depth?: number
   ops_total?: number
   ops_errors_total?: number
+  membership?: MembershipInfo
+  replication_progress?: ReplicationProgressEntry[]
   observed_at: string
   last_success_at?: string
   error?: string
 }
 
+export interface GatewayMemberDetail {
+  node_id: number
+  addr: string
+  role: string
+  raft_role: string
+  is_leader?: boolean
+}
+
+export interface GatewayShardInfo {
+  id: string
+  members?: string[]
+  details?: GatewayMemberDetail[]
+  leader_id?: number
+  term?: number
+  joint?: boolean
+  available?: boolean
+  stale?: boolean
+  observed_at?: string
+  error?: string
+}
+
+export interface MembershipMember {
+  node_id: number
+  addr: string
+  role: string
+}
+
+export interface MembershipInfo {
+  voters: MembershipMember[]
+  old_voters?: MembershipMember[]
+  learners: MembershipMember[]
+  joint: boolean
+}
+
+export interface ReplicationProgressEntry {
+  node_id: number
+  addr: string
+  role: string
+  match_index: number
+  next_index: number
+  lag: number
+}
+
+export type ClusterOpType =
+  | 'add_learner'
+  | 'promote_learner'
+  | 'remove_member'
+  | 'transfer_leadership'
+  | 'drain_member'
+
+export type OperationState =
+  | 'accepted'
+  | 'running'
+  | 'waiting_for_catchup'
+  | 'transferring_leadership'
+  | 'applying_membership_change'
+  | 'verifying'
+  | 'completed'
+  | 'failed'
+  | 'pending_reconciliation'
+  | 'cancelled'
+
+export function isTerminalOperationState(state: OperationState): boolean {
+  return state === 'completed' || state === 'failed' || state === 'cancelled'
+}
+
+export function isCancellableOperationState(state: OperationState): boolean {
+  return state === 'accepted' || state === 'running' || state === 'waiting_for_catchup'
+}
+
+export interface ClusterOperation {
+  id: string
+  org_id: string
+  project_id: string
+  environment_id: string
+  cluster_id: string
+  target_node_id?: string
+  target_raft_node_id: number
+  op_type: ClusterOpType
+  requested_json: string
+  idempotency_key: string
+  idempotency_expires_at: string
+  state: OperationState
+  attempt: number
+  fence_token: number
+  worker_id?: string
+  deadline_at: string
+  result_json: string
+  failure_code?: string
+  failure_message?: string
+  reconcile_reason?: string
+  reconciled_at?: string
+  raft_term: number
+  observed_config_json: string
+  initiated_by_user_id?: string
+  initiated_by_key_id?: string
+  started_at?: string
+  completed_at?: string
+  created_at: string
+  updated_at: string
+}
+
+export interface SubmitOperationPayload {
+  op_type: ClusterOpType
+  target_node_id?: string
+  target_raft_node_id?: number
+  target_addr?: string
+  transfer_to?: number
+  idempotency_key: string
+  timeout_seconds?: number
+}
+
+export interface NodeConsoleItem {
+  cluster_id: string
+  cluster_name: string
+  cluster_slug: string
+  cluster_health?: ClusterHealthState
+  node: ClusterNode
+  observation_available: boolean
+  stale: boolean
+  observed_at?: string
+  last_success_at?: string
+  reachable: boolean
+  observed_role?: string
+  observed_member_role?: string
+  is_voter?: boolean
+  is_learner?: boolean
+  leader?: number
+  has_leader?: boolean
+  term?: number
+  commit_index?: number
+  applied_index?: number
+  last_log_index?: number
+  log_lag?: number
+  match_index?: number
+  next_index?: number
+  peer_lag?: number
+  replication_progress?: ReplicationProgressEntry[]
+  error?: string
+}
+
+export type DriftStatus = 'in_sync' | 'drifted' | 'transitioning' | 'stale_telemetry' | 'unreachable' | 'unknown'
+
+export interface DriftDiscrepancy {
+  code: string
+  severity: 'info' | 'warning' | 'critical'
+  raft_node_id?: number
+  node_id?: string
+  metadata_value?: string
+  observed_value?: string
+  summary: string
+  guidance: string
+}
+
+export interface ClusterDriftReport {
+  cluster_id: string
+  status: DriftStatus
+  in_sync: boolean
+  read_only: boolean
+  has_active_operation: boolean
+  active_operation_id?: string
+  active_operation_state?: string
+  stale: boolean
+  observed_at?: string
+  last_success_at?: string
+  leader_node_id?: number
+  term?: number
+  configured_rf: number
+  configured_nodes_count: number
+  observed_membership?: MembershipInfo
+  discrepancies: DriftDiscrepancy[]
+  summary: string
+  guidance?: string[]
+}
+
+export interface DataPlaneCredential {
+  id: string
+  org_id: string
+  cluster_id: string
+  name: string
+  key_prefix: string
+  jti: string
+  kid: string
+  scopes: string[]
+  expires_at: string
+  revoked_at?: string
+  revoked_reason?: string
+  created_by_user_id?: string
+  created_by_key_id?: string
+  created_at: string
+}
+
 export interface GatewayHealth {
   reachable: boolean
   shard_count?: number
-  shards?: { id: string; members?: string[] }[]
+  shards?: GatewayShardInfo[]
   cross_shard_txn_enabled?: boolean
   observed_at: string
   last_success_at?: string
@@ -138,6 +333,7 @@ export interface ClusterHealthResponse {
   commit_index?: number
   applied_index?: number
   max_log_lag?: number
+  observed_membership?: MembershipInfo
   quorum: QuorumDecision
   nodes: NodeHealth[]
   gateway?: GatewayHealth
@@ -262,5 +458,148 @@ export function validateClusterQuorum(
   return apiFetch<QuorumValidationResponse>(
     withOrgParam(`/api/v2/clusters/${encodeURIComponent(clusterId)}/quorum/validate`, orgId),
     { method: 'POST', body: JSON.stringify({ operation }) },
+  )
+}
+
+export function listOrgNodes(
+  orgId: string,
+  opts?: { cluster_id?: string; refresh?: boolean; limit?: number; offset?: number },
+  signal?: AbortSignal,
+): Promise<Page<NodeConsoleItem>> {
+  return apiFetch<Page<NodeConsoleItem>>(withOrgParam('/api/v2/nodes', orgId, opts), { signal })
+}
+
+export function getClusterDrift(
+  orgId: string,
+  clusterId: string,
+  refresh = false,
+  signal?: AbortSignal,
+): Promise<ClusterDriftReport> {
+  return apiFetch<ClusterDriftReport>(
+    withOrgParam(`/api/v2/clusters/${encodeURIComponent(clusterId)}/drift`, orgId, refresh ? { refresh: true } : undefined),
+    { signal },
+  )
+}
+
+export function listOrgOperations(
+  orgId: string,
+  opts?: { cluster_id?: string; state?: OperationState; limit?: number; offset?: number },
+  signal?: AbortSignal,
+): Promise<Page<ClusterOperation>> {
+  return apiFetch<Page<ClusterOperation>>(withOrgParam('/api/v2/operations', orgId, opts), { signal })
+}
+
+export function listClusterOperations(
+  orgId: string,
+  clusterId: string,
+  opts?: { state?: OperationState; limit?: number; offset?: number },
+  signal?: AbortSignal,
+): Promise<Page<ClusterOperation>> {
+  return apiFetch<Page<ClusterOperation>>(
+    withOrgParam(`/api/v2/clusters/${encodeURIComponent(clusterId)}/operations`, orgId, opts),
+    { signal },
+  )
+}
+
+export function getClusterOperation(
+  orgId: string,
+  clusterId: string,
+  operationId: string,
+  signal?: AbortSignal,
+): Promise<ClusterOperation> {
+  return apiFetch<ClusterOperation>(
+    withOrgParam(
+      `/api/v2/clusters/${encodeURIComponent(clusterId)}/operations/${encodeURIComponent(operationId)}`,
+      orgId,
+    ),
+    { signal },
+  )
+}
+
+export function submitClusterOperation(
+  orgId: string,
+  clusterId: string,
+  payload: SubmitOperationPayload,
+): Promise<ClusterOperation> {
+  return apiFetch<ClusterOperation>(
+    withOrgParam(`/api/v2/clusters/${encodeURIComponent(clusterId)}/operations`, orgId),
+    {
+      method: 'POST',
+      headers: { 'Idempotency-Key': payload.idempotency_key },
+      body: JSON.stringify(payload),
+    },
+  )
+}
+
+export function reconcileClusterOperation(
+  orgId: string,
+  clusterId: string,
+  operationId: string,
+): Promise<ClusterOperation> {
+  return apiFetch<ClusterOperation>(
+    withOrgParam(
+      `/api/v2/clusters/${encodeURIComponent(clusterId)}/operations/${encodeURIComponent(operationId)}/reconcile`,
+      orgId,
+    ),
+    { method: 'POST' },
+  )
+}
+
+export function cancelClusterOperation(
+  orgId: string,
+  clusterId: string,
+  operationId: string,
+): Promise<ClusterOperation> {
+  return apiFetch<ClusterOperation>(
+    withOrgParam(
+      `/api/v2/clusters/${encodeURIComponent(clusterId)}/operations/${encodeURIComponent(operationId)}/cancel`,
+      orgId,
+    ),
+    { method: 'POST' },
+  )
+}
+
+export function listDPClientCredentials(
+  orgId: string,
+  clusterId: string,
+  signal?: AbortSignal,
+): Promise<Page<DataPlaneCredential>> {
+  return apiFetch<Page<DataPlaneCredential>>(
+    withOrgParam(`/api/v2/clusters/${encodeURIComponent(clusterId)}/client-credentials`, orgId),
+    { signal },
+  )
+}
+
+export function createDPClientCredential(
+  orgId: string,
+  clusterId: string,
+  payload: { name: string; scopes: string[]; ttl_seconds?: number },
+): Promise<{ credential: DataPlaneCredential; token: string }> {
+  return apiFetch<{ credential: DataPlaneCredential; token: string }>(
+    withOrgParam(`/api/v2/clusters/${encodeURIComponent(clusterId)}/client-credentials`, orgId),
+    { method: 'POST', body: JSON.stringify(payload) },
+  )
+}
+
+export function rotateDPClientCredential(
+  orgId: string,
+  clusterId: string,
+  credId: string,
+  ttlSeconds?: number,
+): Promise<{ credential: DataPlaneCredential; token: string; propagated_endpoints: number; pending_endpoints?: string[] }> {
+  return apiFetch<{ credential: DataPlaneCredential; token: string; propagated_endpoints: number; pending_endpoints?: string[] }>(
+    withOrgParam(`/api/v2/clusters/${encodeURIComponent(clusterId)}/client-credentials/${encodeURIComponent(credId)}/rotate`, orgId),
+    { method: 'POST', body: JSON.stringify(ttlSeconds ? { ttl_seconds: ttlSeconds } : {}) },
+  )
+}
+
+export function revokeDPClientCredential(
+  orgId: string,
+  clusterId: string,
+  credId: string,
+): Promise<{ revoked: boolean; credential: DataPlaneCredential; propagated_endpoints: number; pending_endpoints?: string[] }> {
+  return apiFetch<{ revoked: boolean; credential: DataPlaneCredential; propagated_endpoints: number; pending_endpoints?: string[] }>(
+    withOrgParam(`/api/v2/clusters/${encodeURIComponent(clusterId)}/client-credentials/${encodeURIComponent(credId)}`, orgId),
+    { method: 'DELETE' },
   )
 }

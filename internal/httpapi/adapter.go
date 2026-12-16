@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
+	"strings"
+	"time"
 
 	"kvstore/internal/ai"
 	"kvstore/internal/metrics"
@@ -124,11 +126,21 @@ type nodeStatusJSON struct {
 
 	// Self-reported health, read directly off this node's own metrics
 	// registry — this is the data peers.go trusts when it polls us.
-	LatencyEWMAms float64         `json:"latency_ewma_ms"`
-	ErrorRate     float64         `json:"error_rate"`
-	QueueDepth    float64         `json:"queue_depth"`
-	LogLag        uint64          `json:"log_lag"`
-	Membership    *membershipJSON `json:"membership,omitempty"`
+	LatencyEWMAms       float64                   `json:"latency_ewma_ms"`
+	ErrorRate           float64                   `json:"error_rate"`
+	QueueDepth          float64                   `json:"queue_depth"`
+	LogLag              uint64                    `json:"log_lag"`
+	Membership          *membershipJSON           `json:"membership,omitempty"`
+	ReplicationProgress []replicationProgressJSON `json:"replication_progress,omitempty"`
+}
+
+type replicationProgressJSON struct {
+	NodeID     uint64 `json:"node_id"`
+	Addr       string `json:"addr"`
+	Role       string `json:"role"`
+	MatchIndex uint64 `json:"match_index"`
+	NextIndex  uint64 `json:"next_index"`
+	Lag        uint64 `json:"lag"`
 }
 
 type membershipMemberJSON struct {
@@ -168,6 +180,41 @@ func buildMembershipJSON(cfg raft.Configuration) *membershipJSON {
 	}
 }
 
+func buildReplicationProgressJSON(st raft.Status) []replicationProgressJSON {
+	if st.Role != raft.Leader || len(st.ReplicationProgress) == 0 {
+		return nil
+	}
+	members := st.Config.AllMembers()
+	out := make([]replicationProgressJSON, 0, len(st.ReplicationProgress))
+	for id, prog := range st.ReplicationProgress {
+		role := "voter"
+		if st.Config.IsLearner(id) {
+			role = "learner"
+		} else if !st.Config.IsVoter(id) {
+			continue
+		}
+		var lag uint64
+		if st.LastLogIdx > prog.MatchIndex {
+			lag = st.LastLogIdx - prog.MatchIndex
+		}
+		out = append(out, replicationProgressJSON{
+			NodeID:     uint64(id),
+			Addr:       members[id],
+			Role:       role,
+			MatchIndex: prog.MatchIndex,
+			NextIndex:  prog.NextIndex,
+			Lag:        lag,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].NodeID < out[j].NodeID
+	})
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 func (a *adapter) localStatusJSON() nodeStatusJSON {
 	st := a.cfg.Node.StatusSnapshot()
 	snap := a.cfg.Metrics.Snapshot()
@@ -190,11 +237,12 @@ func (a *adapter) localStatusJSON() nodeStatusJSON {
 		KeyCount:     a.cfg.Engine.Store().KeyCount(),
 		Uptime:       snap.UptimeSec,
 
-		LatencyEWMAms: hist.EWMA,
-		ErrorRate:     errRate,
-		QueueDepth:    snap.Gauges["inflight_ops"],
-		LogLag:        st.LastLogIdx - st.CommitIndex,
-		Membership:    buildMembershipJSON(st.Config),
+		LatencyEWMAms:       hist.EWMA,
+		ErrorRate:           errRate,
+		QueueDepth:          snap.Gauges["inflight_ops"],
+		LogLag:              st.LastLogIdx - st.CommitIndex,
+		Membership:          buildMembershipJSON(st.Config),
+		ReplicationProgress: buildReplicationProgressJSON(st),
 	}
 }
 
@@ -214,12 +262,13 @@ func (a *adapter) NodeObservations() []ai.NodeObservation {
 		LatencyEWMA: self.LatencyEWMAms, ErrorRate: self.ErrorRate, QueueDepth: self.QueueDepth,
 	}}
 
+	bearer := mintPeerStatusToken(a.cfg)
 	for id, addr := range a.cfg.PeerHTTP {
 		if id == a.cfg.SelfID {
 			continue
 		}
 		obs := ai.NodeObservation{NodeID: id}
-		peer, err := fetchPeerStatus(a.cfg.HTTPClient, addr)
+		peer, err := fetchPeerStatusWithAuth(context.Background(), a.cfg.HTTPClient, peerURL(addr, a.cfg.TLSConfig != nil), false, bearer)
 		if err != nil {
 			obs.IsReachable = false
 		} else {
@@ -236,20 +285,67 @@ func (a *adapter) NodeObservations() []ai.NodeObservation {
 	return out
 }
 
-func fetchPeerStatus(hc *http.Client, addr string) (*nodeStatusJSON, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), hc.Timeout)
+func peerURL(addr string, useTLS bool) string {
+	addr = strings.TrimSpace(addr)
+	if strings.HasPrefix(addr, "http://") || strings.HasPrefix(addr, "https://") {
+		return strings.TrimRight(addr, "/")
+	}
+	if useTLS {
+		return "https://" + addr
+	}
+	return "http://" + addr
+}
+
+func noRedirectHTTPClient(hc *http.Client) *http.Client {
+	if hc == nil {
+		return &http.Client{
+			Timeout: 1500 * time.Millisecond,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	}
+	cp := *hc
+	cp.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	return &cp
+}
+
+func fetchPeerStatus(hc *http.Client, baseOrAddr string) (*nodeStatusJSON, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), noRedirectHTTPClient(hc).Timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/api/v1/status", nil)
+	return fetchPeerStatusContext(ctx, hc, baseOrAddr, false)
+}
+
+func fetchPeerStatusContext(ctx context.Context, hc *http.Client, baseOrAddr string, useTLS bool) (*nodeStatusJSON, error) {
+	return fetchPeerStatusWithAuth(ctx, hc, baseOrAddr, useTLS, "")
+}
+
+func fetchPeerStatusWithAuth(ctx context.Context, hc *http.Client, baseOrAddr string, useTLS bool, bearerToken string) (*nodeStatusJSON, error) {
+	client := noRedirectHTTPClient(hc)
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline && client.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, client.Timeout)
+		defer cancel()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, peerURL(baseOrAddr, useTLS)+"/api/v1/status", nil)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := hc.Do(req)
+	if strings.TrimSpace(bearerToken) != "" {
+		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(bearerToken))
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return nil, fmt.Errorf("httpapi: unexpected redirect (%d) from peer %s", resp.StatusCode, baseOrAddr)
+	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("httpapi: peer %s returned status %d", addr, resp.StatusCode)
+		return nil, fmt.Errorf("httpapi: peer %s returned status %d", baseOrAddr, resp.StatusCode)
 	}
 	var out nodeStatusJSON
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {

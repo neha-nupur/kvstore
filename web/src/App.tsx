@@ -5,18 +5,25 @@ import { LoadingSkeleton } from './components/ui'
 import { AuthProvider, useAuth } from './context/AuthContext'
 import { WorkspaceProvider, useWorkspace } from './context/WorkspaceContext'
 import { AccountPage } from './pages/AccountPage'
+import { AlertsPage } from './pages/AlertsPage'
+import { AssistantPage } from './pages/AssistantPage'
+import { BackupsPage } from './pages/BackupsPage'
 import { ClusterDetailPage } from './pages/ClusterDetailPage'
 import { ClustersPage } from './pages/ClustersPage'
+import { DataExplorerPage } from './pages/DataExplorerPage'
 import { ForgotPasswordPage } from './pages/ForgotPasswordPage'
+import { IntelligenceCenterPage } from './pages/IntelligenceCenterPage'
 import { IntegrationsPage } from './pages/IntegrationsPage'
 import { LoginPage } from './pages/LoginPage'
+import { MonitoringPage } from './pages/MonitoringPage'
+import { NodesPage } from './pages/NodesPage'
 import { OrganizationDetailPage } from './pages/OrganizationDetailPage'
 import { OrganizationsPage } from './pages/OrganizationsPage'
 import { OverviewPage } from './pages/OverviewPage'
-import { PlaceholderPage } from './pages/PlaceholderPage'
 import { ProjectsPage } from './pages/ProjectsPage'
 import { RegisterPage } from './pages/RegisterPage'
 import { SecurityPage } from './pages/SecurityPage'
+import { ShardsPage } from './pages/ShardsPage'
 import { TeamsPage } from './pages/TeamsPage'
 
 function SettingsRedirect() {
@@ -69,14 +76,15 @@ export function App() {
 
           <Route path="/clusters" element={<RequireAuth><ClustersPage /></RequireAuth>} />
           <Route path="/clusters/:clusterId" element={<RequireAuth><ClusterDetailPage /></RequireAuth>} />
-          <Route path="/nodes" element={<RequireAuth><PlaceholderPage title="Nodes" phase="Phase 5" description="Dynamic multi-node scaling (>3 nodes), Add Node wizard, and Raft membership changes will be implemented in Phase 5." /></RequireAuth>} />
-          <Route path="/shards" element={<RequireAuth><PlaceholderPage title="Shards & 2PC Topology" phase="Phase 6" description="Shard assignment, HRW routing inspection, rebalancing, and 2PC recovery tooling will be implemented in Phase 6." /></RequireAuth>} />
-          <Route path="/data" element={<RequireAuth><PlaceholderPage title="Data Explorer" phase="Phase 7" description="Paginated key browsing, JSON validation, and version inspection will be implemented in Phase 7." /></RequireAuth>} />
-          <Route path="/transactions" element={<RequireAuth><PlaceholderPage title="Transactions" phase="Phase 7" description="Visual MVCC and cross-shard transaction console will be implemented in Phase 7." /></RequireAuth>} />
-          <Route path="/analytics" element={<RequireAuth><PlaceholderPage title="Analytics" phase="Phase 8" description="Cross-cluster anomaly detection, Pearson RCA, and capacity forecasting will be implemented in Phase 8." /></RequireAuth>} />
-          <Route path="/assistant" element={<RequireAuth><PlaceholderPage title="AI Assistant" phase="Phase 8" description="Tenant-aware natural-language operations assistant backed by live telemetry will be implemented in Phase 8." /></RequireAuth>} />
-          <Route path="/alerts" element={<RequireAuth><PlaceholderPage title="Alerts & Incidents" phase="Phase 10" description="Threshold policies, incident timelines, and webhook/Slack/email notifications will be implemented in Phase 10." /></RequireAuth>} />
-          <Route path="/monitoring" element={<RequireAuth><PlaceholderPage title="Monitoring" phase="Phase 8" description="Real-time throughput, latency, and Raft replication charts will be implemented in Phase 8–9." /></RequireAuth>} />
+          <Route path="/nodes" element={<RequireAuth><NodesPage /></RequireAuth>} />
+          <Route path="/backups" element={<RequireAuth><BackupsPage /></RequireAuth>} />
+          <Route path="/shards" element={<RequireAuth><ShardsPage /></RequireAuth>} />
+          <Route path="/data" element={<RequireAuth><DataExplorerPage /></RequireAuth>} />
+          <Route path="/transactions" element={<RequireAuth><DataExplorerPage initialTab="transactions" /></RequireAuth>} />
+          <Route path="/analytics" element={<RequireAuth><IntelligenceCenterPage /></RequireAuth>} />
+          <Route path="/assistant" element={<RequireAuth><AssistantPage /></RequireAuth>} />
+          <Route path="/alerts" element={<RequireAuth><AlertsPage /></RequireAuth>} />
+          <Route path="/monitoring" element={<RequireAuth><MonitoringPage /></RequireAuth>} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </AuthProvider>

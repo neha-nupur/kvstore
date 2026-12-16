@@ -77,7 +77,7 @@ internal/
   transport/      TCP wire protocol & client/server
   wal/            Checksummed, fsynced write-ahead log
 web/              React + TypeScript + Vite Control Plane frontend
-docs/             API documentation (docs/API_V2_CLUSTERS.md)
+docs/             Product documentation (architecture, api, deployment, security, operations, development)
 specs/            TLA+ formal specifications
 test/             End-to-end linearizability, membership, and fault-injection tests
 ```
@@ -174,9 +174,15 @@ npm run build
 
 ---
 
-## API Documentation
+## Documentation
 
-- Control Plane Cluster & Node API: [docs/API_V2_CLUSTERS.md](docs/API_V2_CLUSTERS.md)
+- System Architecture: [docs/architecture/system-overview.md](docs/architecture/system-overview.md)
+- Federated Intelligence Architecture: [docs/architecture/federated-intelligence.md](docs/architecture/federated-intelligence.md)
+- Control Plane Cluster & Node API: [docs/api/clusters-v2.md](docs/api/clusters-v2.md)
+- Control Plane Intelligence API: [docs/api/intelligence-v2.md](docs/api/intelligence-v2.md)
+- Security Architecture: [docs/security/security-architecture.md](docs/security/security-architecture.md)
+- Deployment Guide: [docs/deployment/overview.md](docs/deployment/overview.md)
+- Developer Setup: [docs/development/setup.md](docs/development/setup.md)
 - Node Data Plane endpoints (`/api/v1/kv/*`, `/api/v1/txn`, `/api/v1/status`, `/api/v1/metrics.json`, `/api/v1/cluster/*`) are served by `kvnode` when `-http-listen` is configured.
 
 ---

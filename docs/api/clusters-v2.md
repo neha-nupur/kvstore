@@ -2,7 +2,7 @@
 
 ## Scope and Boundaries
 
-- **Registration is not provisioning:** `POST /api/v2/clusters` and `POST /api/v2/clusters/{clusterId}/nodes` register tenant-scoped metadata only. They do not spawn `kvnode` or `kvgateway` processes.
+- **Registration is not provisioning:** `POST /api/v2/clusters` and `POST /api/v2/clusters/{clusterId}/nodes` register tenant-scoped metadata by default; live process/container provisioning is orchestrated separately through the Infrastructure Provisioning API (`/api/v2/infra/*`).
 - **Health inspection is not lifecycle execution:** `GET /health` and `POST /health/refresh` perform read-only Data Plane observation via `dataplane.Aggregator`.
 - **Quorum validation is read-only:** `POST /quorum/validate` evaluates `cluster.EvaluateQuorum` against the latest live observation snapshot and never mutates Raft membership.
 
@@ -27,7 +27,7 @@
 | `GET` | `/api/v2/clusters/{clusterId}/nodes` | `node:read` | List registered nodes (paginated) |
 | `GET` | `/api/v2/clusters/{clusterId}/nodes/{nodeId}` | `node:read` | Get node metadata |
 | `PATCH` | `/api/v2/clusters/{clusterId}/nodes/{nodeId}` | `node:write` | Update permitted node metadata (`name`, `tcp_addr`, `http_addr`, `role`) |
-| `POST` | `/api/v2/clusters/{clusterId}/quorum/validate` | `cluster:quorum:validate` | Evaluate fail-closed quorum safety for `stop \| restart \| pause \| delete \| scale_down` |
+| `POST` | `/api/v2/clusters/{clusterId}/quorum/validate` | `cluster:quorum:validate` | Evaluate fail-closed quorum safety for `stop | restart | pause | delete | scale_down` |
 
 ## Health & Quorum Semantics
 
@@ -55,8 +55,7 @@
 { "operation": "restart" }
 ```
 
-## Frontend UI Routes (`web/`)
+## Web Console Views
 
-- `/clusters` — Clusters list (`ClustersPage.tsx`), health summary cards (`healthy`, `degraded`, `unavailable`, `unknown`), search/scope/health filters, pagination, Register Cluster modal (`cluster:write`), and Archive confirmation (`cluster:archive`).
-- `/clusters/:clusterId` — Cluster overview (`ClusterDetailPage.tsx`), live health & gateway panel (`cluster:health:read`), bounded health refresh (`cluster:health:refresh`), live point-in-time snapshot metrics (unavailable values shown as `Unavailable`, no fabricated historical graphs), registered vs. live node table (`node:read` / `node:write`), and read-only quorum safety validation (`cluster:quorum:validate`).
-
+- `/clusters` — Clusters overview, health summary cards, search/scope/health filters, pagination, registration, and non-destructive archival.
+- `/clusters/:clusterId` — Live health & gateway observation, point-in-time snapshot metrics, registered vs. live Raft nodes, and quorum validation.

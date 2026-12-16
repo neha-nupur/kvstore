@@ -1,6 +1,6 @@
-# KVStore Enterprise — Phase 11 API Reference
+# KVStore Enterprise Control Plane — Federated Intelligence API (`/api/v2/intelligence`)
 
-All Intelligence v2 routes require valid Control Plane authentication (`Authorization: Bearer ...`, `kv_access` cookie + `X-CSRF-Token` on POST, or scoped `X-API-Key`), enforce tenant isolation via `requireClusterPerm`, apply `apiLimiter`, and enforce exact RBAC/API-key scopes.
+All Intelligence v2 routes require valid Control Plane authentication (`Authorization: Bearer ...`, `kv_access` cookie + `X-CSRF-Token` on `POST`, or scoped `X-API-Key`), enforce tenant isolation via `requireClusterPerm`, apply API rate limiting, and enforce exact RBAC/API-key permissions.
 
 ---
 

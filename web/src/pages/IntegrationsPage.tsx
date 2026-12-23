@@ -34,8 +34,16 @@ const SCOPE_GROUPS: { title: string; scopes: string[] }[] = [
     scopes: ['telemetry:read', 'telemetry:query', 'telemetry:manage', 'alerts:read', 'alerts:manage', 'alerts:silence', 'notifications:manage'],
   },
   {
-    title: 'Federated Intelligence & RCA (Phase 11)',
+    title: 'Federated Intelligence & RCA',
     scopes: ['analytics:read', 'intelligence:investigate', 'ai:query'],
+  },
+  {
+    title: 'Enterprise Identity, KMS & Compliance',
+    scopes: ['sso:read', 'sso:manage', 'scim:read', 'scim:manage', 'email:manage', 'kms:read', 'kms:manage', 'siem:read', 'siem:manage', 'compliance:read', 'compliance:export'],
+  },
+  {
+    title: 'Infrastructure & Global Scale',
+    scopes: ['infra:read', 'infra:provision', 'infra:upgrade', 'infra:scale', 'infra:placement', 'infra:dr'],
   },
 ]
 

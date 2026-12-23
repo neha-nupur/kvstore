@@ -25,6 +25,7 @@ import (
 	"kvstore/internal/metrics"
 	"kvstore/internal/raft"
 	"kvstore/internal/storage"
+	"kvstore/internal/storagecrypto"
 	"kvstore/internal/telemetry"
 	"kvstore/internal/tlsutil"
 	"kvstore/internal/transport"
@@ -264,6 +265,8 @@ func main() {
 		telemetryInterval = flag.Duration("telemetry-interval", 10*time.Second, "telemetry collection and batch push interval")
 		telemetryToken    = flag.String("telemetry-token", os.Getenv("KVNODE_TELEMETRY_TOKEN"), "short-lived dpauth Bearer token for telemetry ingestion (alternative to -client-auth-secret)")
 		telemetrySpoolDir = flag.String("telemetry-spool-dir", os.Getenv("KVNODE_TELEMETRY_SPOOL_DIR"), "optional bounded local directory for buffering failed telemetry batches")
+		storageEncKey     = flag.String("storage-enc-key", os.Getenv("KVNODE_STORAGE_ENC_KEY"), "optional key material enabling authenticated AES-256-GCM envelope encryption for WAL and snapshots")
+		storageEncKeyID   = flag.String("storage-enc-key-id", envOrDefault("KVNODE_STORAGE_ENC_KEY_ID", "node-dek-v1"), "active key ID label when -storage-enc-key is configured")
 	)
 	flag.Parse()
 
@@ -330,7 +333,17 @@ func main() {
 		log.Fatalf("cannot create data dir: %v", err)
 	}
 
-	st, err := raft.OpenStorage(nodeDir)
+	var storageKeyring *storagecrypto.Keyring
+	if strings.TrimSpace(*storageEncKey) != "" {
+		kr, kErr := storagecrypto.NewKeyring(strings.TrimSpace(*storageEncKeyID), map[string][]byte{
+			strings.TrimSpace(*storageEncKeyID): []byte(*storageEncKey),
+		})
+		if kErr != nil {
+			log.Fatalf("invalid -storage-enc-key configuration: %v", kErr)
+		}
+		storageKeyring = kr
+	}
+	st, err := raft.OpenStorageWithKeyring(nodeDir, storageKeyring)
 	if err != nil {
 		log.Fatalf("cannot open raft storage: %v", err)
 	}

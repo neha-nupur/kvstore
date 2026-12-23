@@ -26,6 +26,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "  backup <export|verify> [flags]")
 	fmt.Fprintln(os.Stderr, "  restore [flags]")
 	fmt.Fprintln(os.Stderr, "  snapshot [flags]")
+	fmt.Fprintln(os.Stderr, "  infra | upgrade | autoscale | placement | dr [flags]")
 	os.Exit(2)
 }
 
@@ -248,6 +249,9 @@ func main() {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(rep)
+
+	case "infra", "upgrade", "autoscale", "placement", "dr":
+		runControlPlaneCommand(ctx, args[0], args[1:])
 
 	default:
 		usage()

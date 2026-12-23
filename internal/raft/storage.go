@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"kvstore/internal/storagecrypto"
 	"kvstore/internal/wal"
 )
 
@@ -58,6 +59,7 @@ type Storage struct {
 	mu             sync.Mutex
 	dir            string
 	log            *wal.WAL
+	keyring        *storagecrypto.Keyring
 	hs             HardState
 	snap           *Snapshot
 	conf           Configuration
@@ -68,14 +70,21 @@ type Storage struct {
 }
 
 func OpenStorage(dir string) (*Storage, error) {
+	return OpenStorageWithKeyring(dir, nil)
+}
+
+// OpenStorageWithKeyring opens Raft storage with optional authenticated AES-256-GCM
+// envelope encryption for WAL segments and snapshots while keeping legacy unencrypted
+// WAL/snapshot files readable across upgrades.
+func OpenStorageWithKeyring(dir string, kr *storagecrypto.Keyring) (*Storage, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
-	s := &Storage{dir: dir}
+	s := &Storage{dir: dir, keyring: kr}
 	if err := s.loadHardState(); err != nil {
 		return nil, err
 	}
-	if err := recoverSnapshotFiles(dir); err != nil {
+	if err := recoverSnapshotFilesWithKeyring(dir, kr); err != nil {
 		return nil, err
 	}
 	if err := s.loadSnapshot(); err != nil {
@@ -87,10 +96,10 @@ func OpenStorage(dir string) (*Storage, error) {
 	if err := s.loadSnapshotCatalog(); err != nil {
 		return nil, err
 	}
-	if err := recoverWALDirs(dir, s.snap); err != nil {
+	if err := recoverWALDirsWithKeyring(dir, s.snap, kr); err != nil {
 		return nil, err
 	}
-	w, err := wal.Open(filepath.Join(dir, "raftlog"))
+	w, err := wal.OpenWithKeyring(filepath.Join(dir, "raftlog"), kr)
 	if err != nil {
 		return nil, err
 	}
@@ -156,8 +165,19 @@ func (s *Storage) HardState() HardState {
 }
 
 func decodeAndVerifySnapshotBytes(data []byte) (Snapshot, string, error) {
+	return decodeAndVerifySnapshotBytesWithKeyring(data, nil)
+}
+
+func decodeAndVerifySnapshotBytesWithKeyring(data []byte, kr *storagecrypto.Keyring) (Snapshot, string, error) {
 	if len(data) == 0 {
 		return Snapshot{}, "", fmt.Errorf("raft storage: empty snapshot file")
+	}
+	if storagecrypto.IsEncrypted(data) {
+		plain, _, _, err := kr.Decrypt(data, []byte("snapshot"))
+		if err != nil {
+			return Snapshot{}, "", fmt.Errorf("raft storage: decrypt snapshot: %w", err)
+		}
+		data = plain
 	}
 	var env snapshotEnvelope
 	if err := gob.NewDecoder(bytes.NewReader(data)).Decode(&env); err == nil && env.Version == 1 && env.SHA256 != "" && len(env.SnapBytes) > 0 {
@@ -188,14 +208,22 @@ func sha256HexBytes(data []byte) string {
 }
 
 func validateSnapshotFile(path string) (Snapshot, string, error) {
+	return validateSnapshotFileWithKeyring(path, nil)
+}
+
+func validateSnapshotFileWithKeyring(path string, kr *storagecrypto.Keyring) (Snapshot, string, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return Snapshot{}, "", err
 	}
-	return decodeAndVerifySnapshotBytes(data)
+	return decodeAndVerifySnapshotBytesWithKeyring(data, kr)
 }
 
 func recoverSnapshotFiles(baseDir string) error {
+	return recoverSnapshotFilesWithKeyring(baseDir, nil)
+}
+
+func recoverSnapshotFilesWithKeyring(baseDir string, kr *storagecrypto.Keyring) error {
 	mainPath := filepath.Join(baseDir, "snapshot.gob")
 	tmpPath := filepath.Join(baseDir, "snapshot.gob.tmp")
 	bakPath := filepath.Join(baseDir, "snapshot.gob.bak")
@@ -217,7 +245,7 @@ func recoverSnapshotFiles(baseDir string) error {
 		return syncDirBestEffort(baseDir)
 	case !hasMain && hasBak:
 		if hasTmp {
-			if _, _, err := validateSnapshotFile(tmpPath); err == nil {
+			if _, _, err := validateSnapshotFileWithKeyring(tmpPath, kr); err == nil {
 				if err := os.Rename(tmpPath, mainPath); err != nil {
 					return err
 				}
@@ -226,7 +254,7 @@ func recoverSnapshotFiles(baseDir string) error {
 			}
 			_ = os.Remove(tmpPath)
 		}
-		if _, _, err := validateSnapshotFile(bakPath); err != nil {
+		if _, _, err := validateSnapshotFileWithKeyring(bakPath, kr); err != nil {
 			return fmt.Errorf("raft storage: backup snapshot invalid during rollback: %w", err)
 		}
 		if err := os.Rename(bakPath, mainPath); err != nil {
@@ -237,11 +265,11 @@ func recoverSnapshotFiles(baseDir string) error {
 		if hasTmp {
 			_ = os.Remove(tmpPath)
 		}
-		if _, _, err := validateSnapshotFile(mainPath); err == nil {
+		if _, _, err := validateSnapshotFileWithKeyring(mainPath, kr); err == nil {
 			_ = os.Remove(bakPath)
 			return syncDirBestEffort(baseDir)
 		}
-		if _, _, err := validateSnapshotFile(bakPath); err != nil {
+		if _, _, err := validateSnapshotFileWithKeyring(bakPath, kr); err != nil {
 			return fmt.Errorf("raft storage: both main and backup snapshots corrupt: %w", err)
 		}
 		_ = os.Remove(mainPath)
@@ -250,7 +278,7 @@ func recoverSnapshotFiles(baseDir string) error {
 		}
 		return syncDirBestEffort(baseDir)
 	case !hasMain && hasTmp && !hasBak:
-		if _, _, err := validateSnapshotFile(tmpPath); err == nil {
+		if _, _, err := validateSnapshotFileWithKeyring(tmpPath, kr); err == nil {
 			if err := os.Rename(tmpPath, mainPath); err != nil {
 				return err
 			}
@@ -281,7 +309,7 @@ func (s *Storage) loadSnapshot() error {
 		}
 		return err
 	}
-	snap, _, err := decodeAndVerifySnapshotBytes(data)
+	snap, _, err := decodeAndVerifySnapshotBytesWithKeyring(data, s.keyring)
 	if err != nil {
 		return err
 	}
@@ -337,13 +365,21 @@ func (s *Storage) SaveSnapshot(snap Snapshot) error {
 	if err := gob.NewEncoder(&buf).Encode(env); err != nil {
 		return err
 	}
+	writeBytes := buf.Bytes()
+	if s.keyring != nil {
+		encBytes, err := s.keyring.Encrypt(writeBytes, []byte("snapshot"))
+		if err != nil {
+			return err
+		}
+		writeBytes = encBytes
+	}
 
 	mainPath := s.snapPath()
 	tmpPath := mainPath + ".tmp"
 	bakPath := mainPath + ".bak"
 	_ = os.Remove(tmpPath)
 	if _, err := os.Stat(bakPath); err == nil {
-		if err := recoverSnapshotFiles(s.dir); err != nil {
+		if err := recoverSnapshotFilesWithKeyring(s.dir, s.keyring); err != nil {
 			return err
 		}
 	}
@@ -352,7 +388,7 @@ func (s *Storage) SaveSnapshot(snap Snapshot) error {
 	if err != nil {
 		return err
 	}
-	if _, err := f.Write(buf.Bytes()); err != nil {
+	if _, err := f.Write(writeBytes); err != nil {
 		f.Close()
 		_ = os.Remove(tmpPath)
 		return err
@@ -366,7 +402,7 @@ func (s *Storage) SaveSnapshot(snap Snapshot) error {
 		_ = os.Remove(tmpPath)
 		return err
 	}
-	if _, _, err := validateSnapshotFile(tmpPath); err != nil {
+	if _, _, err := validateSnapshotFileWithKeyring(tmpPath, s.keyring); err != nil {
 		_ = os.Remove(tmpPath)
 		return err
 	}
@@ -484,7 +520,7 @@ func (s *Storage) AppendEntries(entries []LogEntry) error {
 
 func (s *Storage) LoadAllEntries() ([]LogEntry, error) {
 	var entries []LogEntry
-	_, err := wal.Replay(filepath.Join(s.dir, "raftlog"), func(rec wal.Record) error {
+	_, err := wal.ReplayWithKeyring(filepath.Join(s.dir, "raftlog"), s.keyring, func(rec wal.Record) error {
 		var e LogEntry
 		dec := gob.NewDecoder(bytes.NewReader(rec.Data))
 		if err := dec.Decode(&e); err != nil {
@@ -563,6 +599,10 @@ func writeCompactionManifest(walDir string, lastIncludedIdx uint64, entryCount i
 }
 
 func validateCompactedWALDir(walDir string, snap *Snapshot) error {
+	return validateCompactedWALDirWithKeyring(walDir, snap, nil)
+}
+
+func validateCompactedWALDirWithKeyring(walDir string, snap *Snapshot, kr *storagecrypto.Keyring) error {
 	markerPath := filepath.Join(walDir, compactionMarkerFile)
 	markerBytes, err := os.ReadFile(markerPath)
 	if err != nil {
@@ -593,7 +633,7 @@ func validateCompactedWALDir(walDir string, snap *Snapshot) error {
 
 	var count int
 	var prevIdx uint64
-	consumed, err := wal.Replay(walDir, func(rec wal.Record) error {
+	consumed, err := wal.ReplayWithKeyring(walDir, kr, func(rec wal.Record) error {
 		var e LogEntry
 		if err := gobDecode(rec.Data, &e); err != nil {
 			return err
@@ -618,19 +658,23 @@ func validateCompactedWALDir(walDir string, snap *Snapshot) error {
 }
 
 func validateActiveWALDir(walDir string, snap *Snapshot) error {
+	return validateActiveWALDirWithKeyring(walDir, snap, nil)
+}
+
+func validateActiveWALDirWithKeyring(walDir string, snap *Snapshot, kr *storagecrypto.Keyring) error {
 	if !dirExists(walDir) {
 		return fmt.Errorf("raft storage: WAL directory missing: %s", walDir)
 	}
 	markerPath := filepath.Join(walDir, compactionMarkerFile)
 	if _, err := os.Stat(markerPath); err == nil {
-		return validateCompactedWALDir(walDir, snap)
+		return validateCompactedWALDirWithKeyring(walDir, snap, kr)
 	}
 	walPath := filepath.Join(walDir, "wal.log")
 	fi, err := os.Stat(walPath)
 	if err != nil {
 		return fmt.Errorf("raft storage: active WAL missing wal.log in %s: %w", walDir, err)
 	}
-	_, err = wal.Replay(walDir, func(rec wal.Record) error {
+	_, err = wal.ReplayWithKeyring(walDir, kr, func(rec wal.Record) error {
 		var e LogEntry
 		return gobDecode(rec.Data, &e)
 	})
@@ -646,6 +690,10 @@ func removeCompactionMarker(walDir string) {
 }
 
 func recoverWALDirs(baseDir string, snap *Snapshot) error {
+	return recoverWALDirsWithKeyring(baseDir, snap, nil)
+}
+
+func recoverWALDirsWithKeyring(baseDir string, snap *Snapshot, kr *storagecrypto.Keyring) error {
 	logDir := filepath.Join(baseDir, "raftlog")
 	tmpDir := filepath.Join(baseDir, "raftlog.tmp")
 	bakDir := filepath.Join(baseDir, "raftlog.bak")
@@ -670,12 +718,12 @@ func recoverWALDirs(baseDir string, snap *Snapshot) error {
 
 	case !hasMain && hasBak:
 		// Crash after moving raftlog -> raftlog.bak, before raftlog.tmp -> raftlog completed.
-		if hasTmp && validateCompactedWALDir(tmpDir, snap) == nil {
+		if hasTmp && validateCompactedWALDirWithKeyring(tmpDir, snap, kr) == nil {
 			if err := os.Rename(tmpDir, logDir); err != nil {
 				return err
 			}
 			_ = syncDirBestEffort(baseDir)
-			if err := validateCompactedWALDir(logDir, snap); err != nil {
+			if err := validateCompactedWALDirWithKeyring(logDir, snap, kr); err != nil {
 				_ = os.RemoveAll(logDir)
 				if rErr := os.Rename(bakDir, logDir); rErr != nil {
 					return rErr
@@ -692,7 +740,7 @@ func recoverWALDirs(baseDir string, snap *Snapshot) error {
 		if hasTmp {
 			_ = os.RemoveAll(tmpDir)
 		}
-		if err := validateActiveWALDir(bakDir, snap); err != nil {
+		if err := validateActiveWALDirWithKeyring(bakDir, snap, kr); err != nil {
 			return fmt.Errorf("raft storage: backup WAL invalid during rollback: %w", err)
 		}
 		if err := os.Rename(bakDir, logDir); err != nil {
@@ -706,7 +754,7 @@ func recoverWALDirs(baseDir string, snap *Snapshot) error {
 		if hasTmp {
 			_ = os.RemoveAll(tmpDir)
 		}
-		if validateActiveWALDir(logDir, snap) == nil {
+		if validateActiveWALDirWithKeyring(logDir, snap, kr) == nil {
 			if err := os.RemoveAll(bakDir); err != nil {
 				return err
 			}
@@ -714,7 +762,7 @@ func recoverWALDirs(baseDir string, snap *Snapshot) error {
 			return syncDirBestEffort(baseDir)
 		}
 		// Installed raftlog failed validation while backup exists -> restore backup.
-		if err := validateActiveWALDir(bakDir, snap); err != nil {
+		if err := validateActiveWALDirWithKeyring(bakDir, snap, kr); err != nil {
 			return fmt.Errorf("raft storage: both main and backup WAL failed validation: %w", err)
 		}
 		if err := os.RemoveAll(logDir); err != nil {
@@ -728,7 +776,7 @@ func recoverWALDirs(baseDir string, snap *Snapshot) error {
 
 	case !hasMain && hasTmp && !hasBak:
 		// No active or backup WAL; accept tmpDir ONLY if it is a completely valid compacted WAL.
-		if validateCompactedWALDir(tmpDir, snap) == nil {
+		if validateCompactedWALDirWithKeyring(tmpDir, snap, kr) == nil {
 			if err := os.Rename(tmpDir, logDir); err != nil {
 				return err
 			}
@@ -760,12 +808,12 @@ func (s *Storage) CompactLogUpTo(lastIncludedIndex uint64, remaining []LogEntry)
 		}
 	}
 	if dirExists(bakDir) {
-		if err := recoverWALDirs(s.dir, s.snap); err != nil {
+		if err := recoverWALDirsWithKeyring(s.dir, s.snap, s.keyring); err != nil {
 			return err
 		}
 	}
 
-	tmpWAL, err := wal.Open(tmpDir)
+	tmpWAL, err := wal.OpenWithKeyring(tmpDir, s.keyring)
 	if err != nil {
 		return err
 	}
@@ -795,7 +843,7 @@ func (s *Storage) CompactLogUpTo(lastIncludedIndex uint64, remaining []LogEntry)
 		_ = os.RemoveAll(tmpDir)
 		return err
 	}
-	if err := validateCompactedWALDir(tmpDir, s.snap); err != nil {
+	if err := validateCompactedWALDirWithKeyring(tmpDir, s.snap, s.keyring); err != nil {
 		_ = os.RemoveAll(tmpDir)
 		return err
 	}
@@ -807,7 +855,7 @@ func (s *Storage) CompactLogUpTo(lastIncludedIndex uint64, remaining []LogEntry)
 
 	// Preserve current valid WAL in raftlog.bak before installing raftlog.tmp.
 	if err := os.Rename(logDir, bakDir); err != nil {
-		w, openErr := wal.Open(logDir)
+		w, openErr := wal.OpenWithKeyring(logDir, s.keyring)
 		if openErr == nil {
 			s.log = w
 		}
@@ -820,7 +868,7 @@ func (s *Storage) CompactLogUpTo(lastIncludedIndex uint64, remaining []LogEntry)
 		// Roll back backup -> active raftlog immediately on rename failure.
 		_ = os.Rename(bakDir, logDir)
 		_ = syncDirBestEffort(s.dir)
-		w, openErr := wal.Open(logDir)
+		w, openErr := wal.OpenWithKeyring(logDir, s.keyring)
 		if openErr == nil {
 			s.log = w
 		}
@@ -829,11 +877,11 @@ func (s *Storage) CompactLogUpTo(lastIncludedIndex uint64, remaining []LogEntry)
 	_ = syncDirBestEffort(s.dir)
 	s.invokeCompactionHook("after_install")
 
-	if err := validateCompactedWALDir(logDir, s.snap); err != nil {
+	if err := validateCompactedWALDirWithKeyring(logDir, s.snap, s.keyring); err != nil {
 		_ = os.RemoveAll(logDir)
 		_ = os.Rename(bakDir, logDir)
 		_ = syncDirBestEffort(s.dir)
-		w, openErr := wal.Open(logDir)
+		w, openErr := wal.OpenWithKeyring(logDir, s.keyring)
 		if openErr == nil {
 			s.log = w
 		}
@@ -842,7 +890,7 @@ func (s *Storage) CompactLogUpTo(lastIncludedIndex uint64, remaining []LogEntry)
 	s.invokeCompactionHook("after_validate")
 
 	if err := os.RemoveAll(bakDir); err != nil {
-		w, openErr := wal.Open(logDir)
+		w, openErr := wal.OpenWithKeyring(logDir, s.keyring)
 		if openErr == nil {
 			s.log = w
 		}
@@ -852,7 +900,7 @@ func (s *Storage) CompactLogUpTo(lastIncludedIndex uint64, remaining []LogEntry)
 	removeCompactionMarker(logDir)
 	_ = syncDirBestEffort(s.dir)
 
-	w, err := wal.Open(logDir)
+	w, err := wal.OpenWithKeyring(logDir, s.keyring)
 	if err != nil {
 		return err
 	}

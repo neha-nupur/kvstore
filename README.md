@@ -181,7 +181,13 @@ npm run build
 - Control Plane Cluster & Node API: [docs/api/clusters-v2.md](docs/api/clusters-v2.md)
 - Control Plane Intelligence API: [docs/api/intelligence-v2.md](docs/api/intelligence-v2.md)
 - Security Architecture: [docs/security/security-architecture.md](docs/security/security-architecture.md)
-- Deployment Guide: [docs/deployment/overview.md](docs/deployment/overview.md)
+- Enterprise Identity (OIDC / SAML / SCIM): [docs/security/enterprise-identity.md](docs/security/enterprise-identity.md)
+- Encryption, KMS, SMTP, SIEM & Compliance: [docs/security/encryption-kms-compliance.md](docs/security/encryption-kms-compliance.md)
+- Deployment Overview: [docs/deployment/overview.md](docs/deployment/overview.md)
+- Docker & Compose: [docs/deployment/docker.md](docs/deployment/docker.md)
+- Kubernetes & Operator: [docs/deployment/kubernetes.md](docs/deployment/kubernetes.md)
+- Linux systemd: [docs/deployment/systemd.md](docs/deployment/systemd.md)
+- Rolling Upgrades, Autoscaling & DR: [docs/operations/upgrades-autoscaling-dr.md](docs/operations/upgrades-autoscaling-dr.md)
 - Developer Setup: [docs/development/setup.md](docs/development/setup.md)
 - Node Data Plane endpoints (`/api/v1/kv/*`, `/api/v1/txn`, `/api/v1/status`, `/api/v1/metrics.json`, `/api/v1/cluster/*`) are served by `kvnode` when `-http-listen` is configured.
 

@@ -596,12 +596,48 @@ func (d *DB) AppendAuditEvent(ctx context.Context, ev repository.AuditEvent) err
 	if ev.CreatedAt.IsZero() {
 		ev.CreatedAt = time.Now().UTC()
 	}
-	_, err := d.SQL.ExecContext(ctx, d.q(`
-		INSERT INTO audit_logs (id, org_id, actor_user_id, actor_api_key_id, event_type, resource_type, resource_id, outcome, request_id, ip_addr, metadata_json, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
-		ev.ID, ev.OrgID, ev.ActorUserID, ev.ActorAPIKeyID, ev.EventType, ev.ResourceType, ev.ResourceID, ev.Outcome, ev.RequestID, ev.IPAddr, ev.MetadataJSON, ev.CreatedAt,
-	)
-	return err
+	return runTxRetry(ctx, func() error {
+		tx, err := d.beginTx(ctx)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = tx.Rollback() }()
+		if _, err := tx.ExecContext(ctx, d.q(`
+			INSERT INTO audit_logs (id, org_id, actor_user_id, actor_api_key_id, event_type, resource_type, resource_id, outcome, request_id, ip_addr, metadata_json, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`),
+			ev.ID, ev.OrgID, ev.ActorUserID, ev.ActorAPIKeyID, ev.EventType, ev.ResourceType, ev.ResourceID, ev.Outcome, ev.RequestID, ev.IPAddr, ev.MetadataJSON, ev.CreatedAt,
+		); err != nil {
+			return err
+		}
+		// Maintain tamper-evident SHA-256 chain when migration 0011 table exists.
+		_, _ = tx.ExecContext(ctx, "SAVEPOINT sp_audit_chain")
+		var seq int64
+		var prevHash string
+		err = tx.QueryRowContext(ctx, d.q(`
+			SELECT seq_num, entry_hash FROM audit_chain_hashes WHERE org_id = ? ORDER BY seq_num DESC LIMIT 1`+d.forUpdateClause()),
+			ev.OrgID,
+		).Scan(&seq, &prevHash)
+		if err == nil || errors.Is(err, sql.ErrNoRows) {
+			if errors.Is(err, sql.ErrNoRows) {
+				prevHash = strings.Repeat("0", 64)
+				seq = 0
+			}
+			nextSeq := seq + 1
+			entryHash := ComputeAuditEntryHash(prevHash, ev)
+			if _, err := tx.ExecContext(ctx, d.q(`
+				INSERT INTO audit_chain_hashes (audit_id, org_id, seq_num, prev_hash, entry_hash, created_at)
+				VALUES (?, ?, ?, ?, ?, ?)`),
+				ev.ID, ev.OrgID, nextSeq, prevHash, entryHash, ev.CreatedAt,
+			); err != nil {
+				return err
+			}
+			_, _ = tx.ExecContext(ctx, "RELEASE SAVEPOINT sp_audit_chain")
+		} else {
+			_, _ = tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT sp_audit_chain")
+			_, _ = tx.ExecContext(ctx, "RELEASE SAVEPOINT sp_audit_chain")
+		}
+		return tx.Commit()
+	})
 }
 
 func (d *DB) ListAuditEvents(ctx context.Context, orgID string, opts repository.ListOptions) (repository.Page[repository.AuditEvent], error) {

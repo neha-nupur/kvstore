@@ -1,0 +1,32 @@
+x-raft-peers: &raft-peers "-peers=1=raft-1:9000,2=raft-2:9000,3=raft-3:9000"
+x-raft-http: &raft-http "-peer-http=1=raft-1:8080,2=raft-2:8080,3=raft-3:8080"
+
+services:
+  raft-1:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    command: [-id=1, -listen=0.0.0.0:9000, -data=/data, *raft-peers, *raft-http, -http-listen=0.0.0.0:8080, -shutdown-transfer-leadership=true]
+    volumes: [raft-1-data:/data]
+    ports: ["18081:8080"]
+    restart: unless-stopped
+  raft-2:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    command: [-id=2, -listen=0.0.0.0:9000, -data=/data, *raft-peers, *raft-http, -http-listen=0.0.0.0:8080, -shutdown-transfer-leadership=true]
+    volumes: [raft-2-data:/data]
+    ports: ["18082:8080"]
+    restart: unless-stopped
+  raft-3:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    command: [-id=3, -listen=0.0.0.0:9000, -data=/data, *raft-peers, *raft-http, -http-listen=0.0.0.0:8080, -shutdown-transfer-leadership=true]
+    volumes: [raft-3-data:/data]
+    ports: ["18083:8080"]
+    restart: unless-stopped
+volumes:
+  raft-1-data:
+  raft-2-data:
+  raft-3-data:

@@ -28,8 +28,8 @@ func TestMigrationsOrderAndFailureRollbackSQLite(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if n != 10 {
-		t.Fatalf("expected 10 migrations applied, got %d", n)
+	if n != 12 {
+		t.Fatalf("expected 12 migrations applied, got %d", n)
 	}
 	n2, err := Run(ctx, db, config.DriverSQLite)
 	if err != nil || n2 != 0 {
@@ -58,8 +58,8 @@ func TestMigrationsPostgresIfConfigured(t *testing.T) {
 	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM schema_migrations").Scan(&cnt); err != nil {
 		t.Fatalf("query schema_migrations: %v", err)
 	}
-	if cnt < 10 {
-		t.Fatalf("expected >= 10 applied postgres migrations, got %d", cnt)
+	if cnt < 12 {
+		t.Fatalf("expected >= 12 applied postgres migrations, got %d", cnt)
 	}
 
 	verifyMigrationFailureRollback(t, ctx, db, config.DriverPostgres)

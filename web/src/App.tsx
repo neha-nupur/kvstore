@@ -11,7 +11,10 @@ import { BackupsPage } from './pages/BackupsPage'
 import { ClusterDetailPage } from './pages/ClusterDetailPage'
 import { ClustersPage } from './pages/ClustersPage'
 import { DataExplorerPage } from './pages/DataExplorerPage'
+import { EncryptionCompliancePage } from './pages/EncryptionCompliancePage'
+import { EnterpriseIdentityPage } from './pages/EnterpriseIdentityPage'
 import { ForgotPasswordPage } from './pages/ForgotPasswordPage'
+import { InfrastructurePage } from './pages/InfrastructurePage'
 import { IntelligenceCenterPage } from './pages/IntelligenceCenterPage'
 import { IntegrationsPage } from './pages/IntegrationsPage'
 import { LoginPage } from './pages/LoginPage'
@@ -71,6 +74,9 @@ export function App() {
           <Route path="/projects" element={<RequireAuth><ProjectsPage /></RequireAuth>} />
           <Route path="/users" element={<RequireAuth><TeamsPage /></RequireAuth>} />
           <Route path="/security" element={<RequireAuth><SecurityPage /></RequireAuth>} />
+          <Route path="/identity" element={<RequireAuth><EnterpriseIdentityPage /></RequireAuth>} />
+          <Route path="/compliance" element={<RequireAuth><EncryptionCompliancePage /></RequireAuth>} />
+          <Route path="/infrastructure" element={<RequireAuth><InfrastructurePage /></RequireAuth>} />
           <Route path="/integrations" element={<RequireAuth><IntegrationsPage /></RequireAuth>} />
           <Route path="/settings" element={<RequireAuth><SettingsRedirect /></RequireAuth>} />
 

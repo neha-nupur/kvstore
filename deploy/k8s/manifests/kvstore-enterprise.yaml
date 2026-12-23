@@ -1,0 +1,208 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kvstore-system
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kvstore-operator
+  namespace: kvstore-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kvstore-operator-role
+  namespace: kvstore-system
+rules:
+  - apiGroups: ["", "apps", "policy", "networking.k8s.io", "kvstore.io"]
+    resources: ["pods", "services", "configmaps", "persistentvolumeclaims", "statefulsets", "deployments", "poddisruptionbudgets", "networkpolicies", "kvstoreclusters", "kvstoreshards", "kvstorenodes", "kvstorebackups", "kvstorerestores"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kvstore-operator-binding
+  namespace: kvstore-system
+subjects:
+  - kind: ServiceAccount
+    name: kvstore-operator
+    namespace: kvstore-system
+roleRef:
+  kind: Role
+  name: kvstore-operator-role
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kvnode-headless
+  namespace: kvstore-system
+spec:
+  clusterIP: None
+  selector:
+    app: kvnode
+  ports:
+    - name: raft-tcp
+      port: 9000
+    - name: http-api
+      port: 8080
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: kvnode-quorum-pdb
+  namespace: kvstore-system
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: kvnode
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kvstore-default-netpol
+  namespace: kvstore-system
+spec:
+  podSelector:
+    matchLabels:
+      app: kvnode
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: kvnode
+        - podSelector:
+            matchLabels:
+              app: kvgateway
+        - podSelector:
+            matchLabels:
+              app: kvcontrol
+      ports:
+        - port: 9000
+        - port: 8080
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: kvnode
+      ports:
+        - port: 9000
+        - port: 8080
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: kvnode
+  namespace: kvstore-system
+spec:
+  serviceName: kvnode-headless
+  replicas: 3
+  podManagementPolicy: Parallel
+  updateStrategy:
+    type: OnDelete
+  selector:
+    matchLabels:
+      app: kvnode
+  template:
+    metadata:
+      labels:
+        app: kvnode
+    spec:
+      serviceAccountName: kvstore-operator
+      terminationGracePeriodSeconds: 45
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels: { app: kvnode }
+                topologyKey: kubernetes.io/hostname
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels: { app: kvnode }
+      containers:
+        - name: kvnode
+          image: ghcr.io/neha-nupur/kvstore-dataplane:latest
+          args:
+            - "-shutdown-transfer-leadership=true"
+            - "-http-listen=0.0.0.0:8080"
+            - "-listen=0.0.0.0:9000"
+            - "-data=/data"
+          envFrom:
+            - secretRef:
+                name: kvstore-dataplane-secrets
+                optional: true
+          ports:
+            - containerPort: 9000
+            - containerPort: 8080
+          readinessProbe:
+            httpGet: { path: /api/v1/status, port: 8080 }
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /api/v1/status, port: 8080 }
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          startupProbe:
+            httpGet: { path: /api/v1/status, port: 8080 }
+            failureThreshold: 24
+            periodSeconds: 5
+          resources:
+            requests: { cpu: "250m", memory: "256Mi" }
+            limits: { cpu: "2000m", memory: "2Gi" }
+          volumeMounts:
+            - name: data
+              mountPath: /data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 20Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kvcontrol
+  namespace: kvstore-system
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: kvcontrol }
+  template:
+    metadata:
+      labels: { app: kvcontrol }
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+      containers:
+        - name: kvcontrol
+          image: ghcr.io/neha-nupur/kvstore-controlplane:latest
+          envFrom:
+            - secretRef:
+                name: kvstore-controlplane-secrets
+                optional: true
+          ports:
+            - containerPort: 8095
+          readinessProbe:
+            httpGet: { path: /api/v2/health, port: 8095 }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /api/v2/version, port: 8095 }
+            periodSeconds: 15
+          resources:
+            requests: { cpu: "100m", memory: "128Mi" }
+            limits: { cpu: "1000m", memory: "1Gi" }

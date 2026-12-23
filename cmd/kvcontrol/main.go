@@ -26,11 +26,16 @@ import (
 	"kvstore/internal/controlplane/config"
 	"kvstore/internal/controlplane/dataplane"
 	"kvstore/internal/controlplane/db"
+	"kvstore/internal/controlplane/identity"
+	"kvstore/internal/controlplane/infra"
 	"kvstore/internal/controlplane/intelligence"
+	"kvstore/internal/controlplane/kms"
 	"kvstore/internal/controlplane/logging"
 	"kvstore/internal/controlplane/migrations"
+	"kvstore/internal/controlplane/notify"
 	"kvstore/internal/controlplane/security"
 	"kvstore/internal/controlplane/sharding"
+	"kvstore/internal/controlplane/siem"
 	cptel "kvstore/internal/controlplane/telemetry"
 	"kvstore/internal/dpauth"
 	"kvstore/internal/tlsutil"
@@ -228,6 +233,16 @@ func main() {
 	intelSvc.Start(ctx)
 	defer intelSvc.Stop()
 
+	kmsSvc := kms.NewService(database, cfg.MFAEncKey)
+	emailSvc := notify.NewEmailService(database, kmsSvc, logger)
+	emailSvc.Start(ctx)
+	defer emailSvc.Stop()
+	siemSvc := siem.NewService(database, kmsSvc, logger)
+	siemSvc.Start(ctx)
+	defer siemSvc.Stop()
+	identitySvc := identity.NewService(database, database, kmsSvc)
+	infraSvc := infra.NewService(database, database, opCoord, dpAgg, dpClient, database, database, intelSvc, database, kmsSvc, logger)
+
 	apiSrv := api.NewServer(database, logger, cfg.CORSOrigins, cfg.WebDistDir, api.BuildInfo{
 		Version:   version,
 		BuildTime: buildTime,
@@ -239,7 +254,9 @@ func main() {
 		WithBackups(backupSvc).
 		WithSharding(shardSvc).
 		WithTelemetry(telemetrySvc, dpClientAuth.AsVerifier()).
-		WithIntelligence(intelSvc, database)
+		WithIntelligence(intelSvc, database).
+		WithIdentityCompliance(database, identitySvc, kmsSvc, emailSvc, siemSvc).
+		WithInfra(infraSvc, database)
 
 	var tlsCfg *tls.Config
 	if cfg.TLSEnabled {

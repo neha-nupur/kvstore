@@ -15,10 +15,15 @@ import (
 	backupservice "kvstore/internal/controlplane/backup"
 	"kvstore/internal/controlplane/cluster"
 	"kvstore/internal/controlplane/dataplane"
+	"kvstore/internal/controlplane/identity"
+	"kvstore/internal/controlplane/infra"
 	"kvstore/internal/controlplane/intelligence"
+	"kvstore/internal/controlplane/kms"
+	"kvstore/internal/controlplane/notify"
 	"kvstore/internal/controlplane/repository"
 	"kvstore/internal/controlplane/security"
 	"kvstore/internal/controlplane/sharding"
+	"kvstore/internal/controlplane/siem"
 	cptel "kvstore/internal/controlplane/telemetry"
 	"kvstore/internal/dpauth"
 )
@@ -53,6 +58,13 @@ type Server struct {
 	telemetryVerifier *dpauth.Verifier
 	intel             *intelligence.Service
 	intelRepo         repository.IntelligenceRepository
+	idComplianceRepo  repository.IdentityComplianceRepository
+	identitySvc       *identity.Service
+	kmsSvc            *kms.Service
+	emailSvc          *notify.EmailService
+	siemSvc           *siem.Service
+	infraSvc          *infra.Service
+	infraRepo         repository.InfrastructureRepository
 	jwt               *security.JWTManager
 	mfaJWT            *security.JWTManager
 	mfaBox            *security.SecretBox
@@ -178,6 +190,30 @@ func (s *Server) WithIntelligence(svc *intelligence.Service, repo repository.Int
 	return s
 }
 
+// WithIdentityCompliance attaches SSO/SCIM, SMTP, KMS/Encryption, and SIEM/Compliance services.
+func (s *Server) WithIdentityCompliance(
+	repo repository.IdentityComplianceRepository,
+	idSvc *identity.Service,
+	kmsSvc *kms.Service,
+	emailSvc *notify.EmailService,
+	siemSvc *siem.Service,
+) *Server {
+	s.idComplianceRepo = repo
+	s.identitySvc = idSvc
+	s.kmsSvc = kmsSvc
+	s.emailSvc = emailSvc
+	s.siemSvc = siemSvc
+	return s
+}
+
+// WithInfra attaches Phase 13 Infrastructure Provisioning, Rolling Upgrades,
+// Autoscaling, Placement, and Disaster Recovery orchestration.
+func (s *Server) WithInfra(svc *infra.Service, repo repository.InfrastructureRepository) *Server {
+	s.infraSvc = svc
+	s.infraRepo = repo
+	return s
+}
+
 func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/v2/health", s.handleHealth)
 	s.mux.HandleFunc("GET /api/v2/version", s.handleVersion)
@@ -192,6 +228,9 @@ func (s *Server) routes() {
 	s.registerExplorerRoutes()
 	s.registerTelemetryRoutes()
 	s.registerIntelligenceRoutes()
+	s.registerIdentityRoutes()
+	s.registerComplianceRoutes()
+	s.registerInfraRoutes()
 	s.mux.HandleFunc("/api/v2/", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, r, http.StatusNotFound, "not_found", "API endpoint not found")
 	})

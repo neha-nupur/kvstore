@@ -13,6 +13,8 @@ var (
 	ErrValidation         = errors.New("repository: invalid input")
 	ErrPreconditionFailed = errors.New("repository: precondition failed")
 	ErrQuotaExceeded      = errors.New("repository: organization quota exceeded")
+	ErrUnauthorized       = errors.New("repository: unauthorized")
+	ErrForbidden          = errors.New("repository: forbidden")
 )
 
 // Page wraps paginated list responses.

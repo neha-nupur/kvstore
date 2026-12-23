@@ -94,8 +94,10 @@ func parsePageOpts(r *http.Request) repository.ListOptions {
 
 func (s *Server) writeRepoError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
-	case errors.Is(err, tenancy.ErrForbidden):
+	case errors.Is(err, tenancy.ErrForbidden), errors.Is(err, repository.ErrForbidden):
 		writeError(w, r, http.StatusForbidden, "forbidden", "access to the requested organization is forbidden")
+	case errors.Is(err, repository.ErrUnauthorized):
+		writeError(w, r, http.StatusUnauthorized, "unauthorized", err.Error())
 	case errors.Is(err, repository.ErrNotFound):
 		writeError(w, r, http.StatusNotFound, "not_found", "requested resource was not found")
 	case errors.Is(err, repository.ErrConflict):

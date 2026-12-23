@@ -1,0 +1,64 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ .Release.Name }}-kvnode-pdb
+spec:
+  minAvailable: {{ .Values.dataplane.minAvailableQuorum }}
+  selector:
+    matchLabels:
+      app: kvnode
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-kvcontrol
+spec:
+  replicas: {{ .Values.controlplane.replicas }}
+  selector:
+    matchLabels:
+      app: kvcontrol
+  template:
+    metadata:
+      labels:
+        app: kvcontrol
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+      containers:
+        - name: kvcontrol
+          image: "{{ .Values.image.controlplaneRepository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          envFrom:
+            - secretRef:
+                name: {{ .Values.controlplane.existingSecret }}
+          ports:
+            - containerPort: {{ .Values.controlplane.port }}
+          readinessProbe:
+            httpGet: { path: /api/v2/health, port: {{ .Values.controlplane.port }} }
+            periodSeconds: 10
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-kvgateway
+spec:
+  replicas: {{ .Values.gateway.replicas }}
+  selector:
+    matchLabels:
+      app: kvgateway
+  template:
+    metadata:
+      labels:
+        app: kvgateway
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+      containers:
+        - name: kvgateway
+          image: "{{ .Values.image.dataplaneRepository }}:{{ .Values.image.tag }}"
+          command: ["/usr/local/bin/kvgateway"]
+          args: ["-http-listen=0.0.0.0:{{ .Values.gateway.port }}", "-data-dir=/data"]
+          ports:
+            - containerPort: {{ .Values.gateway.port }}

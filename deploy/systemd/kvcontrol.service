@@ -1,0 +1,23 @@
+[Unit]
+Description=KVStore Enterprise Control Plane
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=kvstore
+Group=kvstore
+EnvironmentFile=/etc/kvstore/kvcontrol.env
+WorkingDirectory=/var/lib/kvstore/controlplane
+ExecStart=/usr/local/bin/kvcontrol
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=30s
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/kvstore/controlplane
+
+[Install]
+WantedBy=multi-user.target

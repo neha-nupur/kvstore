@@ -9,6 +9,7 @@ Thumbs.db
 # Environment & Secrets
 .env
 .env.*
+dev.env
 !.env.example
 *.pem
 *.key
@@ -20,6 +21,8 @@ Thumbs.db
 *.sqlite
 *.sqlite3
 *.log
+*.tmp
+*.pid
 *.gob
 /data*/
 

@@ -244,7 +244,7 @@ func (s *Server) audit(r *http.Request, orgID, userID, keyID, eventType, resType
 		return nil
 	}
 	reqID := RequestIDFromContext(r.Context())
-	err := s.sec.AppendAuditEvent(r.Context(), repository.AuditEvent{
+	ev := repository.AuditEvent{
 		OrgID:         orgID,
 		ActorUserID:   userID,
 		ActorAPIKeyID: keyID,
@@ -255,7 +255,12 @@ func (s *Server) audit(r *http.Request, orgID, userID, keyID, eventType, resType
 		RequestID:     reqID,
 		IPAddr:        clientIP(r),
 		MetadataJSON:  meta,
-	})
+		CreatedAt:     time.Now().UTC(),
+	}
+	err := s.sec.AppendAuditEvent(r.Context(), ev)
+	if err == nil && s.siemSvc != nil && orgID != "" {
+		s.siemSvc.Emit(ev)
+	}
 	if err != nil && s.logger != nil {
 		s.logger.Error("audit event persistence failed",
 			"event_type", eventType,

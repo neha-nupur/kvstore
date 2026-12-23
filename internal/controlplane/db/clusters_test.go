@@ -72,8 +72,8 @@ func TestSQLiteMigration0003To0004PreservesExistingRecords(t *testing.T) {
 	if err != nil {
 		t.Fatalf("migrations.Run(0003->0005): %v", err)
 	}
-	if applied != 7 {
-		t.Fatalf("expected 7 migrations (0004..0010) applied, got %d", applied)
+	if applied != 9 {
+		t.Fatalf("expected 9 migrations (0004..0012) applied, got %d", applied)
 	}
 
 	gotCluster, err := dLeg.GetCluster(ctx, "org_leg", "clu_leg1")

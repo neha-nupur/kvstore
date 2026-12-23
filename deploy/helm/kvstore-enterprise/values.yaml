@@ -1,0 +1,23 @@
+image:
+  dataplaneRepository: ghcr.io/neha-nupur/kvstore-dataplane
+  controlplaneRepository: ghcr.io/neha-nupur/kvstore-controlplane
+  tag: "1.0.0"
+  pullPolicy: IfNotPresent
+
+dataplane:
+  replicas: 3
+  minAvailableQuorum: 2
+  storageSize: 20Gi
+  resources:
+    requests: { cpu: "250m", memory: "256Mi" }
+    limits: { cpu: "2000m", memory: "2Gi" }
+
+gateway:
+  replicas: 2
+  port: 8090
+
+controlplane:
+  replicas: 1
+  port: 8095
+  existingSecret: kvstore-controlplane-secrets
+  dbDriver: postgres

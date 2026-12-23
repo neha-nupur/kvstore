@@ -24,6 +24,7 @@ import (
 	"kvstore/internal/ai"
 	"kvstore/internal/client"
 	"kvstore/internal/httpapi"
+	"kvstore/internal/raft"
 )
 
 // scriptLLM is a scripted LLM backend: each Plan call gets the next canned
@@ -51,7 +52,16 @@ func (s *scriptLLM) LLMStats() ai.LLMStats {
 }
 
 func TestEndToEndNLQueryThroughLiveHTTP(t *testing.T) {
-	c := newTestCluster(t, 3)
+	c := newTestClusterWithOptions(t, 3, func(id raft.NodeID) raft.Options {
+		return raft.Options{
+			ID:                 id,
+			ElectionTimeoutMin: 250 * time.Millisecond,
+			ElectionTimeoutMax: 500 * time.Millisecond,
+			HeartbeatInterval:  50 * time.Millisecond,
+			SnapshotThreshold:  50,
+			ProposalTimeout:    2 * time.Second,
+		}
+	})
 	leader, ok := c.WaitForLeader(3 * time.Second)
 	if !ok {
 		t.Fatal("no leader elected")

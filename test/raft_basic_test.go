@@ -22,13 +22,17 @@ func fastOpts(id raft.NodeID) raft.Options {
 }
 
 func newTestCluster(t *testing.T, n int) *fault.Cluster {
+	return newTestClusterWithOptions(t, n, fastOpts)
+}
+
+func newTestClusterWithOptions(t *testing.T, n int, optsFn func(raft.NodeID) raft.Options) *fault.Cluster {
 	t.Helper()
 	dir := t.TempDir()
 	ids := make([]raft.NodeID, n)
 	for i := 0; i < n; i++ {
 		ids[i] = raft.NodeID(i + 1)
 	}
-	c, err := fault.NewCluster(dir, ids, fastOpts)
+	c, err := fault.NewCluster(dir, ids, optsFn)
 	if err != nil {
 		t.Fatalf("failed to create cluster: %v", err)
 	}

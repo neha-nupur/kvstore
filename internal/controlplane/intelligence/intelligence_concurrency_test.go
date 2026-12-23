@@ -189,9 +189,9 @@ func TestDataPlaneContinuesWhenControlPlaneUnavailable(t *testing.T) {
 	optsFn := func(id raft.NodeID) raft.Options {
 		return raft.Options{
 			ID:                 id,
-			ElectionTimeoutMin: 60 * time.Millisecond,
-			ElectionTimeoutMax: 120 * time.Millisecond,
-			HeartbeatInterval:  20 * time.Millisecond,
+			ElectionTimeoutMin: 250 * time.Millisecond,
+			ElectionTimeoutMax: 500 * time.Millisecond,
+			HeartbeatInterval:  50 * time.Millisecond,
 			SnapshotThreshold:  50,
 			ProposalTimeout:    2 * time.Second,
 		}

@@ -2,6 +2,7 @@ package db_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -54,11 +55,13 @@ func runConcurrencySuite(t *testing.T, d *db.DB) {
 
 	// 1. Two simultaneous refresh rotations using the same refresh token.
 	t.Run("simultaneous_refresh_rotation", func(t *testing.T) {
-		u, err := d.RegisterUser(ctx, "conc-ref-"+time.Now().Format("150405.000000")+"@kv.io", "RefUser", "hash")
+		suf := fmt.Sprintf("%d", time.Now().UnixNano())
+		u, err := d.RegisterUser(ctx, "conc-ref-"+suf+"@kv.io", "RefUser", "hash")
 		if err != nil {
 			t.Fatalf("RegisterUser: %v", err)
 		}
-		_, err = d.CreateSession(ctx, u.ID, "old-hash-1", "ua", "127.0.0.1", time.Now().UTC().Add(time.Hour))
+		oldHash := "old-hash-" + suf
+		_, err = d.CreateSession(ctx, u.ID, oldHash, "ua", "127.0.0.1", time.Now().UTC().Add(time.Hour))
 		if err != nil {
 			t.Fatalf("CreateSession: %v", err)
 		}
@@ -71,8 +74,8 @@ func runConcurrencySuite(t *testing.T, d *db.DB) {
 			go func(idx int) {
 				defer wg.Done()
 				<-start
-				newHash := "new-hash-" + string(rune('a'+idx))
-				_, reuse, err := d.RotateSessionRefresh(ctx, "old-hash-1", newHash, time.Now().UTC().Add(time.Hour))
+				newHash := "new-hash-" + suf + "-" + string(rune('a'+idx))
+				_, reuse, err := d.RotateSessionRefresh(ctx, oldHash, newHash, time.Now().UTC().Add(time.Hour))
 				if err == nil {
 					okCount.Add(1)
 				} else if reuse {

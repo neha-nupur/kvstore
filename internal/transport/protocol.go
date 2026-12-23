@@ -1,6 +1,10 @@
 package transport
 
-import "kvstore/internal/raft"
+import (
+	"kvstore/internal/explorer"
+	"kvstore/internal/hlc"
+	"kvstore/internal/raft"
+)
 
 type ClientOpKind byte
 
@@ -21,12 +25,61 @@ const (
 	OpPrepareTxn
 	OpCommitPreparedTxn
 	OpAbortPreparedTxn
+	OpExplore
 )
 
 type KVOp struct {
-	Kind  ClientOpKind
-	Key   string
-	Value []byte
+	Kind        ClientOpKind
+	Key         string
+	Value       []byte
+	ExpiresAtNs int64
+}
+
+type ExploreKind string
+
+const (
+	ExploreInspectKey      ExploreKind = "inspect_key"
+	ExploreQueryKeys       ExploreKind = "query_keys"
+	ExploreKeyVersion      ExploreKind = "key_version"
+	ExploreCompareVersions ExploreKind = "compare_versions"
+	ExploreShardStats      ExploreKind = "shard_stats"
+	ExploreParticipantTxns ExploreKind = "participant_txns"
+)
+
+type ExploreRequest struct {
+	Kind              ExploreKind
+	Key               string
+	Consistency       explorer.ConsistencyMode
+	AsOf              hlc.Timestamp
+	IncludeHistory    bool
+	IncludeValue      bool
+	IncludeFull       bool
+	MaxVersions       int
+	MaxPreviewBytes   int
+	Prefix            string
+	StartKey          string
+	EndKey            string
+	IncludeStart      bool
+	IncludeEnd        bool
+	AfterKey          string
+	Limit             int
+	MaxScanKeys       int
+	IncludeTombstones bool
+	IncludeExpired    bool
+	VersionID         string
+	CompareLeftID     string
+	CompareRightID    string
+	ShardID           string
+	TopologyVersion   uint64
+}
+
+type ExploreReply struct {
+	Inspection  *explorer.KeyInspection       `json:"inspection,omitempty"`
+	KeyList     *explorer.KeyListResult       `json:"key_list,omitempty"`
+	Version     *explorer.VersionSummary      `json:"version,omitempty"`
+	Comparison  *explorer.VersionComparison   `json:"comparison,omitempty"`
+	Stats       *explorer.ShardStatistics     `json:"stats,omitempty"`
+	Txns        []explorer.TransactionInspection `json:"txns,omitempty"`
 }
 
 type ClientRequest struct {
@@ -41,6 +94,35 @@ type ClientRequest struct {
 	// unique ID per distributed transaction and using it consistently
 	// across every shard and every phase.
 	TxnID uint64
+
+	// ExpiresAtNs optionally sets a deterministic Unix-nanosecond expiration
+	// timestamp for OpPut writes.
+	ExpiresAtNs int64
+
+	// Explore carries read-only Data Explorer queries for OpExplore.
+	Explore *ExploreRequest
+
+	// HLC optionally carries the sender's Hybrid Logical Clock timestamp for
+	// cross-node causal ordering. Zero indicates a legacy/unstamped sender.
+	HLC hlc.Timestamp
+}
+
+type ShardMemberSummary struct {
+	NodeID uint64
+	Addr   string
+	Role   string // "voter" | "old_voter" | "learner"
+}
+
+type ShardStatusSummary struct {
+	NodeID    uint64
+	Role      string
+	Term      uint64
+	Leader    uint64
+	HasLeader bool
+	Joint     bool
+	Voters    []ShardMemberSummary
+	OldVoters []ShardMemberSummary
+	Learners  []ShardMemberSummary
 }
 
 type ClientReply struct {
@@ -51,6 +133,7 @@ type ClientReply struct {
 	NotLeader  bool
 	Err        string
 	StatusText string
+	StatusInfo *ShardStatusSummary
 
 	// Prepared and ConflictKeys carry OpPrepareTxn's vote: Prepared=true
 	// means this shard has locked every key in the request's Ops on the
@@ -58,6 +141,13 @@ type ClientReply struct {
 	// will, for this txnID) and ConflictKeys names why.
 	Prepared     bool
 	ConflictKeys []string
+
+	// Explore carries structured read-only Data Explorer results for OpExplore.
+	Explore *ExploreReply
+
+	// HLC carries the responder's causal timestamp after executing/observing
+	// the request so callers advance their local clock accordingly.
+	HLC hlc.Timestamp
 }
 
 type Envelope struct {

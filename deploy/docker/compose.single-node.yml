@@ -1,0 +1,19 @@
+services:
+  kvnode-1:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    command:
+      - -id=1
+      - -listen=0.0.0.0:9000
+      - -peers=1=kvnode-1:9000
+      - -http-listen=0.0.0.0:8080
+      - -data=/data
+    ports:
+      - "8081:8080"
+      - "9001:9000"
+    volumes:
+      - kvstore_single_data:/data
+    restart: unless-stopped
+volumes:
+  kvstore_single_data:

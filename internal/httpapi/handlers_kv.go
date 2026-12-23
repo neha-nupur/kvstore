@@ -11,11 +11,14 @@ import (
 	"kvstore/internal/transport"
 )
 
-// isMaxBytesError reports whether err came from an http.MaxBytesReader
-// tripping its cap (the wrapped error type differs across Go versions, so
-// match on the documented message rather than the concrete type).
-
 const kvOpTimeout = 5 * time.Second
+
+func isFencedWriteErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(err.Error(), "range fenced")
+}
 
 // isMaxBytesError reports whether err came from an http.MaxBytesReader
 // tripping its cap (the wrapped error type differs across Go versions, so
@@ -70,6 +73,10 @@ func (s *Server) handleKV(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := s.cfg.KV.Put(ctx, key, []byte(body.Value)); err != nil {
+			if isFencedWriteErr(err) {
+				writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": "shard_fenced"})
+				return
+			}
 			writeJSONError(w, http.StatusServiceUnavailable, err.Error())
 			return
 		}
@@ -77,6 +84,10 @@ func (s *Server) handleKV(w http.ResponseWriter, r *http.Request) {
 
 	case http.MethodDelete:
 		if err := s.cfg.KV.Delete(ctx, key); err != nil {
+			if isFencedWriteErr(err) {
+				writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "code": "shard_fenced"})
+				return
+			}
 			writeJSONError(w, http.StatusServiceUnavailable, err.Error())
 			return
 		}

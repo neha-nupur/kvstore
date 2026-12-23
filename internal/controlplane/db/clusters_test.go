@@ -70,10 +70,10 @@ func TestSQLiteMigration0003To0004PreservesExistingRecords(t *testing.T) {
 
 	applied, err := migrations.Run(ctx, dLeg.SQL, config.DriverSQLite)
 	if err != nil {
-		t.Fatalf("migrations.Run(0003->0004): %v", err)
+		t.Fatalf("migrations.Run(0003->0005): %v", err)
 	}
-	if applied != 1 {
-		t.Fatalf("expected only 1 migration (0004_clusters) applied, got %d", applied)
+	if applied != 9 {
+		t.Fatalf("expected 9 migrations (0004..0012) applied, got %d", applied)
 	}
 
 	gotCluster, err := dLeg.GetCluster(ctx, "org_leg", "clu_leg1")

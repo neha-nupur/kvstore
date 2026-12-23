@@ -1,0 +1,82 @@
+# Full KVStore Enterprise stack: PostgreSQL 19 + Control Plane + 2 Raft shards + Gateway.
+# Supply real secrets via environment variables or an un-committed .env file (never hardcode prod secrets here).
+services:
+  postgres:
+    image: postgres:19-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-kvstore}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-kvcontrol}
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-kvstore} -d ${POSTGRES_DB:-kvcontrol}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks: [controlplane-net]
+
+  kvcontrol:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.controlplane
+    environment:
+      KVCONTROL_LISTEN: 0.0.0.0:8095
+      KVCONTROL_DB_DRIVER: postgres
+      KVCONTROL_DB_DSN: postgres://${POSTGRES_USER:-kvstore}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-kvcontrol}?sslmode=disable
+      KVCONTROL_DEV_MODE: ${KVCONTROL_DEV_MODE:-true}
+      KVCONTROL_JWT_SECRET: ${KVCONTROL_JWT_SECRET:?set KVCONTROL_JWT_SECRET}
+      KVCONTROL_MFA_ENC_KEY: ${KVCONTROL_MFA_ENC_KEY:?set KVCONTROL_MFA_ENC_KEY}
+      KVCONTROL_BACKUP_STORAGE_DIR: /var/lib/kvcontrol/backups
+    volumes:
+      - controlplane-backups:/var/lib/kvcontrol/backups
+    ports:
+      - "8095:8095"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [controlplane-net, dataplane-net]
+    restart: unless-stopped
+
+  shard-a-1:
+    build: { context: ../.., dockerfile: Dockerfile }
+    command: [-id=1, -listen=0.0.0.0:9000, -data=/data, "-peers=1=shard-a-1:9000,2=shard-a-2:9000,3=shard-a-3:9000", "-peer-http=1=shard-a-1:8080,2=shard-a-2:8080,3=shard-a-3:8080", -http-listen=0.0.0.0:8080]
+    volumes: [shard-a-1-data:/data]
+    networks: [dataplane-net]
+    restart: unless-stopped
+  shard-a-2:
+    build: { context: ../.., dockerfile: Dockerfile }
+    command: [-id=2, -listen=0.0.0.0:9000, -data=/data, "-peers=1=shard-a-1:9000,2=shard-a-2:9000,3=shard-a-3:9000", "-peer-http=1=shard-a-1:8080,2=shard-a-2:8080,3=shard-a-3:8080", -http-listen=0.0.0.0:8080]
+    volumes: [shard-a-2-data:/data]
+    networks: [dataplane-net]
+    restart: unless-stopped
+  shard-a-3:
+    build: { context: ../.., dockerfile: Dockerfile }
+    command: [-id=3, -listen=0.0.0.0:9000, -data=/data, "-peers=1=shard-a-1:9000,2=shard-a-2:9000,3=shard-a-3:9000", "-peer-http=1=shard-a-1:8080,2=shard-a-2:8080,3=shard-a-3:8080", -http-listen=0.0.0.0:8080]
+    volumes: [shard-a-3-data:/data]
+    networks: [dataplane-net]
+    restart: unless-stopped
+
+  kvgateway:
+    build: { context: ../.., dockerfile: Dockerfile }
+    entrypoint: ["/usr/local/bin/kvgateway"]
+    command:
+      - -http-listen=0.0.0.0:8090
+      - -data-dir=/data
+      - -shards=shard-a=shard-a-1:9000|shard-a-2:9000|shard-a-3:9000
+    volumes: [gateway-data:/data]
+    ports: ["8090:8090"]
+    networks: [dataplane-net]
+    restart: unless-stopped
+
+networks:
+  controlplane-net:
+  dataplane-net:
+
+volumes:
+  pg-data:
+  controlplane-backups:
+  shard-a-1-data:
+  shard-a-2-data:
+  shard-a-3-data:
+  gateway-data:

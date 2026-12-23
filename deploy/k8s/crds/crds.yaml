@@ -1,0 +1,129 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: kvstoreclusters.kvstore.io
+spec:
+  group: kvstore.io
+  scope: Namespaced
+  names:
+    plural: kvstoreclusters
+    singular: kvstorecluster
+    kind: KVStoreCluster
+    shortNames: [kvc]
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties:
+                version: { type: string }
+                replicas: { type: integer, minimum: 1 }
+                shards: { type: integer, minimum: 1 }
+                storageSize: { type: string }
+                retainPvcOnDelete: { type: boolean }
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: kvstoreshards.kvstore.io
+spec:
+  group: kvstore.io
+  scope: Namespaced
+  names:
+    plural: kvstoreshards
+    singular: kvstoreshard
+    kind: KVStoreShard
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties:
+                cluster: { type: string }
+                replicas: { type: integer, minimum: 1 }
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: kvstorenodes.kvstore.io
+spec:
+  group: kvstore.io
+  scope: Namespaced
+  names:
+    plural: kvstorenodes
+    singular: kvstorenode
+    kind: KVStoreNode
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties:
+                shard: { type: string }
+                raftId: { type: integer }
+                role: { type: string }
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: kvstorebackups.kvstore.io
+spec:
+  group: kvstore.io
+  scope: Namespaced
+  names:
+    plural: kvstorebackups
+    singular: kvstorebackup
+    kind: KVStoreBackup
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties:
+                cluster: { type: string }
+                backupType: { type: string }
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: kvstorerestores.kvstore.io
+spec:
+  group: kvstore.io
+  scope: Namespaced
+  names:
+    plural: kvstorerestores
+    singular: kvstorerestore
+    kind: KVStoreRestore
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          properties:
+            spec:
+              type: object
+              properties:
+                cluster: { type: string }
+                backupRef: { type: string }

@@ -3,9 +3,11 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -32,6 +34,8 @@ func (s *Server) registerClusterRoutes() {
 	s.mux.HandleFunc("PATCH /api/v2/clusters/{clusterId}/nodes/{nodeId}", s.requireClusterPerm(rbac.PermNodeWrite, s.handleUpdateClusterNode))
 
 	s.mux.HandleFunc("POST /api/v2/clusters/{clusterId}/quorum/validate", s.requireClusterPerm(rbac.PermClusterQuorumValidate, s.handleValidateClusterQuorum))
+	s.mux.HandleFunc("GET /api/v2/clusters/{clusterId}/drift", s.requireClusterPerm(rbac.PermClusterDriftRead, s.handleGetClusterDrift))
+	s.mux.HandleFunc("GET /api/v2/nodes", s.requireClusterPerm(rbac.PermNodeRead, s.handleListOrgNodes))
 }
 
 func (s *Server) requireClusters(w http.ResponseWriter, r *http.Request) bool {
@@ -318,24 +322,25 @@ func (s *Server) handleUpdateClusterNode(w http.ResponseWriter, r *http.Request)
 }
 
 type clusterHealthAPIResponse struct {
-	ClusterID       string                       `json:"cluster_id"`
-	Health          dataplane.ClusterHealthState `json:"health"`
-	Stale           bool                         `json:"stale"`
-	ObservedAt      *time.Time                   `json:"observed_at,omitempty"`
-	LastSuccessAt   *time.Time                   `json:"last_success_at,omitempty"`
-	RegisteredNodes int                          `json:"registered_nodes"`
-	ReachableNodes  int                          `json:"reachable_nodes"`
-	HealthyVoters   int                          `json:"healthy_voters"`
-	LeaderNodeID    *int64                       `json:"leader_node_id,omitempty"`
-	Term            *uint64                      `json:"term,omitempty"`
-	CommitIndex     *uint64                      `json:"commit_index,omitempty"`
-	AppliedIndex    *uint64                      `json:"applied_index,omitempty"`
-	MaxLogLag       *uint64                      `json:"max_log_lag,omitempty"`
-	Quorum          cluster.QuorumDecision       `json:"quorum"`
-	Nodes           []dataplane.NodeHealth       `json:"nodes"`
-	Gateway         *dataplane.GatewayHealth     `json:"gateway,omitempty"`
-	Reasons         []string                     `json:"reasons,omitempty"`
-	PollingError    string                       `json:"polling_error,omitempty"`
+	ClusterID          string                       `json:"cluster_id"`
+	Health             dataplane.ClusterHealthState `json:"health"`
+	Stale              bool                         `json:"stale"`
+	ObservedAt         *time.Time                   `json:"observed_at,omitempty"`
+	LastSuccessAt      *time.Time                   `json:"last_success_at,omitempty"`
+	RegisteredNodes    int                          `json:"registered_nodes"`
+	ReachableNodes     int                          `json:"reachable_nodes"`
+	HealthyVoters      int                          `json:"healthy_voters"`
+	LeaderNodeID       *int64                       `json:"leader_node_id,omitempty"`
+	Term               *uint64                      `json:"term,omitempty"`
+	CommitIndex        *uint64                      `json:"commit_index,omitempty"`
+	AppliedIndex       *uint64                      `json:"applied_index,omitempty"`
+	MaxLogLag          *uint64                      `json:"max_log_lag,omitempty"`
+	ObservedMembership *dataplane.MembershipInfo    `json:"observed_membership,omitempty"`
+	Quorum             cluster.QuorumDecision       `json:"quorum"`
+	Nodes              []dataplane.NodeHealth       `json:"nodes"`
+	Gateway            *dataplane.GatewayHealth     `json:"gateway,omitempty"`
+	Reasons            []string                     `json:"reasons,omitempty"`
+	PollingError       string                       `json:"polling_error,omitempty"`
 }
 
 func (s *Server) buildHealthAPIResponse(
@@ -377,24 +382,25 @@ func (s *Server) buildHealthAPIResponse(
 
 	obsAt := rep.ObservedAt
 	return clusterHealthAPIResponse{
-		ClusterID:       cfg.ID,
-		Health:          rep.Health,
-		Stale:           rep.Stale,
-		ObservedAt:      &obsAt,
-		LastSuccessAt:   rep.LastSuccessAt,
-		RegisteredNodes: activeRegistered,
-		ReachableNodes:  reachable,
-		HealthyVoters:   dec.HealthyVoters,
-		LeaderNodeID:    rep.LeaderNodeID,
-		Term:            rep.Term,
-		CommitIndex:     rep.CommitIndex,
-		AppliedIndex:    rep.AppliedIndex,
-		MaxLogLag:       rep.MaxLogLag,
-		Quorum:          dec,
-		Nodes:           rep.Nodes,
-		Gateway:         rep.Gateway,
-		Reasons:         rep.Reasons,
-		PollingError:    rep.PollingError,
+		ClusterID:          cfg.ID,
+		Health:             rep.Health,
+		Stale:              rep.Stale,
+		ObservedAt:         &obsAt,
+		LastSuccessAt:      rep.LastSuccessAt,
+		RegisteredNodes:    activeRegistered,
+		ReachableNodes:     reachable,
+		HealthyVoters:      dec.HealthyVoters,
+		LeaderNodeID:       rep.LeaderNodeID,
+		Term:               rep.Term,
+		CommitIndex:        rep.CommitIndex,
+		AppliedIndex:       rep.AppliedIndex,
+		MaxLogLag:          rep.MaxLogLag,
+		ObservedMembership: rep.ObservedMembership,
+		Quorum:             dec,
+		Nodes:              rep.Nodes,
+		Gateway:            rep.Gateway,
+		Reasons:            rep.Reasons,
+		PollingError:       rep.PollingError,
 	}
 }
 
@@ -553,4 +559,296 @@ func (s *Server) writeClusterError(w http.ResponseWriter, r *http.Request, err e
 		return
 	}
 	s.writeRepoError(w, r, err)
+}
+
+type nodeConsoleItem struct {
+	ClusterID            string                               `json:"cluster_id"`
+	ClusterName          string                               `json:"cluster_name"`
+	ClusterSlug          string                               `json:"cluster_slug"`
+	ClusterHealth        dataplane.ClusterHealthState         `json:"cluster_health,omitempty"`
+	Node                 repository.ClusterNode               `json:"node"`
+	ObservationAvailable bool                                 `json:"observation_available"`
+	Stale                bool                                 `json:"stale"`
+	ObservedAt           *time.Time                           `json:"observed_at,omitempty"`
+	LastSuccessAt        *time.Time                           `json:"last_success_at,omitempty"`
+	Reachable            bool                                 `json:"reachable"`
+	ObservedRole         string                               `json:"observed_role,omitempty"`
+	ObservedMemberRole   string                               `json:"observed_member_role,omitempty"` // voter | learner | unknown
+	IsVoter              *bool                                `json:"is_voter,omitempty"`
+	IsLearner            *bool                                `json:"is_learner,omitempty"`
+	Leader               *uint64                              `json:"leader,omitempty"`
+	HasLeader            *bool                                `json:"has_leader,omitempty"`
+	Term                 *uint64                              `json:"term,omitempty"`
+	CommitIndex          *uint64                              `json:"commit_index,omitempty"`
+	AppliedIndex         *uint64                              `json:"applied_index,omitempty"`
+	LastLogIndex         *uint64                              `json:"last_log_index,omitempty"`
+	LogLag               *uint64                              `json:"log_lag,omitempty"`
+	MatchIndex           *uint64                              `json:"match_index,omitempty"`
+	NextIndex            *uint64                              `json:"next_index,omitempty"`
+	PeerLag              *uint64                              `json:"peer_lag,omitempty"`
+	ReplicationProgress  []dataplane.ReplicationProgressEntry `json:"replication_progress,omitempty"`
+	Error                string                               `json:"error,omitempty"`
+}
+
+func (s *Server) handleListOrgNodes(w http.ResponseWriter, r *http.Request) {
+	if !s.requireClusters(w, r) {
+		return
+	}
+	scope, _ := tenancy.FromContext(r.Context())
+	filterClusterID := strings.TrimSpace(r.URL.Query().Get("cluster_id"))
+	if filterClusterID != "" {
+		if _, ok := validateAPIIdentifier("cluster_id", filterClusterID); !ok {
+			writeError(w, r, http.StatusBadRequest, "validation_error", "invalid cluster_id filter")
+			return
+		}
+	}
+
+	var clusters []repository.Cluster
+	if filterClusterID != "" {
+		cl, err := s.clusters.GetCluster(r.Context(), scope.OrgID, filterClusterID)
+		if err != nil {
+			s.writeClusterError(w, r, err)
+			return
+		}
+		clusters = []repository.Cluster{cl}
+	} else {
+		clPage, err := s.clusters.ListClusters(r.Context(), scope.OrgID, repository.ClusterFilter{}, repository.ListOptions{Limit: 100})
+		if err != nil {
+			s.writeClusterError(w, r, err)
+			return
+		}
+		clusters = clPage.Items
+	}
+
+	now := time.Now().UTC()
+	items := make([]nodeConsoleItem, 0)
+	for _, cl := range clusters {
+		nodesPage, err := s.clusters.ListNodes(r.Context(), scope.OrgID, cl.ID, repository.ListOptions{Limit: 100})
+		if err != nil {
+			s.writeClusterError(w, r, err)
+			return
+		}
+		var rep *dataplane.ClusterHealthReport
+		if s.dp != nil {
+			if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("refresh")), "true") {
+				if rRep, rErr := s.dp.RefreshCluster(r.Context(), scope.OrgID, cl.ID); rErr == nil {
+					rep = &rRep
+				}
+			}
+			if rep == nil {
+				if cRep, ok, cErr := s.dp.GetCachedHealth(r.Context(), scope.OrgID, cl.ID, now); cErr == nil && ok {
+					rep = &cRep
+				}
+			}
+		}
+
+		liveByRaftID := make(map[int64]dataplane.NodeHealth)
+		leaderProgressByRaftID := make(map[uint64]dataplane.ReplicationProgressEntry)
+		if rep != nil {
+			for _, nh := range rep.Nodes {
+				liveByRaftID[nh.RaftNodeID] = nh
+				if nh.Reachable && nh.Role == "leader" {
+					for _, rp := range nh.ReplicationProgress {
+						leaderProgressByRaftID[rp.NodeID] = rp
+					}
+				}
+			}
+		}
+
+		for _, n := range nodesPage.Items {
+			item := nodeConsoleItem{
+				ClusterID:   cl.ID,
+				ClusterName: cl.Name,
+				ClusterSlug: cl.Slug,
+				Node:        n,
+			}
+			if rep != nil {
+				item.ClusterHealth = rep.Health
+				item.Stale = rep.Stale
+				if nh, ok := liveByRaftID[n.RaftNodeID]; ok {
+					item.ObservationAvailable = true
+					obsAt := nh.ObservedAt
+					item.ObservedAt = &obsAt
+					item.LastSuccessAt = nh.LastSuccessAt
+					item.Reachable = nh.Reachable
+					item.ObservedRole = nh.Role
+					isV := nh.IsVoter
+					isL := nh.IsLearner
+					item.IsVoter = &isV
+					item.IsLearner = &isL
+					switch {
+					case nh.IsVoter:
+						item.ObservedMemberRole = "voter"
+					case nh.IsLearner:
+						item.ObservedMemberRole = "learner"
+					case nh.Reachable:
+						item.ObservedMemberRole = "non_member"
+					default:
+						item.ObservedMemberRole = "unknown"
+					}
+					item.Leader = nh.Leader
+					item.HasLeader = nh.HasLeader
+					item.Term = nh.Term
+					item.CommitIndex = nh.CommitIndex
+					item.AppliedIndex = nh.AppliedIndex
+					item.LastLogIndex = nh.LastLogIndex
+					item.LogLag = nh.LogLag
+					item.ReplicationProgress = nh.ReplicationProgress
+					item.Error = nh.Error
+				}
+				if rp, ok := leaderProgressByRaftID[uint64(n.RaftNodeID)]; ok {
+					mIdx := rp.MatchIndex
+					nIdx := rp.NextIndex
+					lag := rp.Lag
+					item.MatchIndex = &mIdx
+					item.NextIndex = &nIdx
+					item.PeerLag = &lag
+				}
+			}
+			items = append(items, item)
+		}
+	}
+
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].ClusterName != items[j].ClusterName {
+			return items[i].ClusterName < items[j].ClusterName
+		}
+		return items[i].Node.RaftNodeID < items[j].Node.RaftNodeID
+	})
+
+	opts := parsePageOpts(r)
+	total := len(items)
+	start := opts.Offset
+	if start > total {
+		start = total
+	}
+	end := start + opts.Limit
+	if end > total {
+		end = total
+	}
+	writeJSON(w, http.StatusOK, repository.Page[nodeConsoleItem]{
+		Items:  items[start:end],
+		Total:  total,
+		Limit:  opts.Limit,
+		Offset: opts.Offset,
+	})
+}
+
+func (s *Server) handleGetClusterDrift(w http.ResponseWriter, r *http.Request) {
+	if !s.requireClusters(w, r) {
+		return
+	}
+	scope, _ := tenancy.FromContext(r.Context())
+	clusterID, ok := validateAPIIdentifier("cluster_id", r.PathValue("clusterId"))
+	if !ok {
+		writeError(w, r, http.StatusBadRequest, "validation_error", "invalid clusterId path parameter")
+		return
+	}
+
+	cfg, err := s.clusters.GetCluster(r.Context(), scope.OrgID, clusterID)
+	if err != nil {
+		s.writeClusterError(w, r, err)
+		return
+	}
+	nodesPage, err := s.clusters.ListNodes(r.Context(), scope.OrgID, clusterID, repository.ListOptions{Limit: 100})
+	if err != nil {
+		s.writeClusterError(w, r, err)
+		return
+	}
+
+	var activeOp *repository.ClusterOperation
+	if s.ops != nil {
+		opPage, opErr := s.ops.ListOperations(r.Context(), scope.OrgID, clusterID, repository.OperationFilter{}, repository.ListOptions{Limit: 20})
+		if opErr == nil {
+			for i := range opPage.Items {
+				if !opPage.Items[i].State.IsTerminal() {
+					cp := opPage.Items[i]
+					activeOp = &cp
+					break
+				}
+			}
+		}
+	}
+
+	now := time.Now().UTC()
+	var rep dataplane.ClusterHealthReport
+	var hasObs bool
+	if s.dp != nil {
+		if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("refresh")), "true") {
+			if !s.hasEffectivePermission(r.Context(), scope, rbac.PermClusterHealthRefresh) {
+				writeError(w, r, http.StatusForbidden, "forbidden", "cluster:health:refresh permission required to force refresh")
+				return
+			}
+			rRep, rErr := s.dp.RefreshCluster(r.Context(), scope.OrgID, clusterID)
+			if rErr == nil {
+				rep = rRep
+				hasObs = true
+			}
+		}
+		if !hasObs {
+			cRep, okObs, cErr := s.dp.GetCachedHealth(r.Context(), scope.OrgID, clusterID, now)
+			if cErr != nil {
+				s.writeClusterError(w, r, cErr)
+				return
+			}
+			if okObs {
+				rep = cRep
+				hasObs = true
+			}
+		}
+	}
+
+	in := cluster.DriftInput{
+		Cluster:         cfg,
+		RegisteredNodes: nodesPage.Items,
+		ActiveOperation: activeOp,
+		HasObservation:  hasObs,
+	}
+	if hasObs {
+		obsAt := rep.ObservedAt
+		in.ObservationStale = rep.Stale
+		in.ObservedAt = &obsAt
+		in.LastSuccessAt = rep.LastSuccessAt
+		in.LeaderNodeID = rep.LeaderNodeID
+		in.Term = rep.Term
+		if rep.ObservedMembership != nil {
+			m := cluster.MembershipInfo{Joint: rep.ObservedMembership.Joint}
+			for _, v := range rep.ObservedMembership.Voters {
+				m.Voters = append(m.Voters, cluster.MemberInfo{NodeID: v.NodeID, Addr: v.Addr, Role: v.Role})
+			}
+			for _, v := range rep.ObservedMembership.OldVoters {
+				m.OldVoters = append(m.OldVoters, cluster.MemberInfo{NodeID: v.NodeID, Addr: v.Addr, Role: v.Role})
+			}
+			for _, l := range rep.ObservedMembership.Learners {
+				m.Learners = append(m.Learners, cluster.MemberInfo{NodeID: l.NodeID, Addr: l.Addr, Role: l.Role})
+			}
+			in.ObservedMembership = &m
+		}
+		snap := s.dp.BuildObservationSnapshot(rep)
+		if snap != nil {
+			in.Nodes = snap.Nodes
+		}
+	}
+
+	drift := cluster.EvaluateClusterDrift(in)
+	if drift.Status == cluster.DriftStatusDrifted {
+		codes := make([]string, 0, len(drift.Discrepancies))
+		for _, d := range drift.Discrepancies {
+			codes = append(codes, fmt.Sprintf("%s:%d", d.Code, d.RaftNodeID))
+		}
+		sig := string(drift.Status) + "|" + strings.Join(codes, ",")
+		s.driftAuditMu.Lock()
+		prevSig := s.lastDriftHash[clusterID]
+		s.lastDriftHash[clusterID] = sig
+		s.driftAuditMu.Unlock()
+		if prevSig != sig {
+			_ = s.audit(r, scope.OrgID, scope.ActorUserID, scope.ActorAPIKeyID, "cluster.drift_detected", "cluster", clusterID, "warning", fmt.Sprintf(`{"discrepancies":%d,"codes":%q}`, len(drift.Discrepancies), strings.Join(codes, ",")))
+		}
+	} else if drift.Status == cluster.DriftStatusInSync {
+		s.driftAuditMu.Lock()
+		delete(s.lastDriftHash, clusterID)
+		s.driftAuditMu.Unlock()
+	}
+
+	writeJSON(w, http.StatusOK, drift)
 }

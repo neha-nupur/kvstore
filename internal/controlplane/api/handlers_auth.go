@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"kvstore/internal/controlplane/notify"
 	"kvstore/internal/controlplane/repository"
 	"kvstore/internal/controlplane/security"
 	"kvstore/internal/controlplane/tenancy"
@@ -480,6 +481,14 @@ func (s *Server) handlePasswordResetRequest(w http.ResponseWriter, r *http.Reque
 	if usr, err := s.sec.GetUserByEmail(r.Context(), in.Email); err == nil {
 		plain, hash, _ := security.RandomToken(24)
 		_ = s.sec.CreatePasswordReset(r.Context(), usr.ID, hash, time.Now().UTC().Add(30*time.Minute))
+		if s.emailSvc != nil {
+			_, _ = s.emailSvc.SendTransactional(r.Context(), notify.Message{
+				OrgID:     notify.SystemEmailOrgID,
+				Recipient: usr.Email,
+				Template:  "password_reset",
+				Vars:      map[string]string{"token": plain},
+			})
+		}
 		if s.devMode {
 			resp["dev_reset_token"] = plain
 		}

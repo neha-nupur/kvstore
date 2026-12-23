@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"kvstore/internal/fault"
 	"kvstore/internal/raft"
 )
 
@@ -21,7 +22,27 @@ import (
 // With pre-vote, the isolated node's term never advances while it cannot
 // win, and the incumbent leader survives the rejoin untouched.
 func TestStaleRejoiningNodeDoesNotDisruptCluster(t *testing.T) {
-	c := newTestCluster(t, 3)
+	// Use wider heartbeat/election margins (30ms / 200-350ms) than fastOpts
+	// so parallel CI CPU scheduling jitter cannot trigger a spurious healthy-
+	// cluster election during the multi-second observation windows, while 1.8s
+	// of isolation still spans ~5-9 failed pre-vote timeouts on the partitioned node.
+	prevoteOpts := func(id raft.NodeID) raft.Options {
+		return raft.Options{
+			ID:                 id,
+			ElectionTimeoutMin: 200 * time.Millisecond,
+			ElectionTimeoutMax: 350 * time.Millisecond,
+			HeartbeatInterval:  30 * time.Millisecond,
+			SnapshotThreshold:  50,
+			ProposalTimeout:    2 * time.Second,
+		}
+	}
+	c, err := fault.NewCluster(t.TempDir(), []raft.NodeID{1, 2, 3}, prevoteOpts)
+	if err != nil {
+		t.Fatalf("failed to create cluster: %v", err)
+	}
+	c.StartAll()
+	t.Cleanup(c.Shutdown)
+
 	leader, ok := c.WaitForLeader(3 * time.Second)
 	if !ok {
 		t.Fatal("no leader")
@@ -59,10 +80,10 @@ func TestStaleRejoiningNodeDoesNotDisruptCluster(t *testing.T) {
 	t.Cleanup(net.HealAll)
 
 	// Hold the partition long enough that, without pre-vote, the isolated
-	// node would burn a dozen-plus election timeouts and inflate its term.
+	// node would burn ~5-9 election timeouts and inflate its term.
 	isolatedNode := c.Node(isolated)
 	termWhileIsolated := isolatedNode.Node.StatusSnapshot().Term
-	time.Sleep(1500 * time.Millisecond)
+	time.Sleep(1800 * time.Millisecond)
 
 	// INVARIANT 1: the isolated node's real term must not have advanced
 	// (pre-vote campaigns carry a hypothetical term and never persist

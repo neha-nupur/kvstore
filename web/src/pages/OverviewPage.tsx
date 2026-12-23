@@ -44,7 +44,7 @@ export function OverviewPage() {
             {user ? `${greeting()}, ${user.name}` : 'Control Plane Overview'}
           </h1>
           <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-            Phase 1 Foundation · Live Control Plane telemetry from <code className="font-mono">/api/v2/health</code> and <code className="font-mono">/api/v2/version</code>
+            Live Control Plane &amp; Data Plane telemetry from <code className="font-mono">/api/v2/health</code> and <code className="font-mono">/api/v2/version</code>
           </p>
         </div>
         <button
@@ -140,31 +140,27 @@ export function OverviewPage() {
 
       <div className="grid gap-4 md:grid-cols-2">
         <Card
-          title="Multi-Tenancy & IAM"
-          subtitle="Organizations, Projects, RBAC"
-          action={<Badge tone="violet">Phase 2–3</Badge>}
+          title="Multi-Tenancy, IAM & Client Auth"
+          subtitle="Organizations, Projects, RBAC, MFA & Scoped Credentials"
+          action={<Badge tone="success">Active</Badge>}
         >
           <div className="flex items-start gap-3 text-xs text-slate-500 dark:text-slate-400">
             <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-[#8B5CF6]" />
             <p>
-              Not configured yet. Database foundation tables (<code className="font-mono">organizations</code>,{' '}
-              <code className="font-mono">users</code>, <code className="font-mono">projects</code>,{' '}
-              <code className="font-mono">environments</code>) are migrated and ready for Phase 2–3 implementation.
+              Tenant isolation, 9-role RBAC, TOTP MFA, session rotation, audit logging, and scoped Control Plane API keys are active. Scoped Data Plane client credentials can be issued and revoked per cluster while preserving offline node validation.
             </p>
           </div>
         </Card>
 
         <Card
-          title="Data Plane Integration"
-          subtitle="Managed Clusters, Nodes & Shards"
-          action={<Badge tone="neutral">Phase 4–6</Badge>}
+          title="Data Plane Orchestration & Safety"
+          subtitle="Cluster Health, Drift Detection & Reconciled Membership Ops"
+          action={<Badge tone="info">Authoritative Raft</Badge>}
         >
           <div className="flex items-start gap-3 text-xs text-slate-500 dark:text-slate-400">
             <Server className="mt-0.5 h-4 w-4 shrink-0 text-[#22D3EE]" />
             <p>
-              Cluster orchestration is not yet wired to <code className="font-mono">kvcontrol</code>. Existing{' '}
-              <code className="font-mono">kvnode</code> instances continue operating independently with their built-in{' '}
-              <code className="font-mono">/dashboard</code> intact.
+              Cluster health polling, read-only metadata-vs-Raft drift detection, durable membership operations (<code className="font-mono">add_learner</code>, <code className="font-mono">promote_learner</code>, <code className="font-mono">remove_member</code>, <code className="font-mono">transfer_leadership</code>, <code className="font-mono">drain_member</code>), and background reconciliation are wired to <code className="font-mono">kvcontrol</code>. Backup/restore (Phase 7) and analytics/alerting (Phases 8+) remain upcoming.
             </p>
           </div>
         </Card>

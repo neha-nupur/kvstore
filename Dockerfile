@@ -3,7 +3,7 @@
 # ---- build stage ----------------------------------------------------------
 # The three runtime binaries (kvnode, kvgateway, kvctl) use only the Go
 # standard library; go.sum is copied alongside go.mod for reproducible builds.
-FROM golang:1.25-bookworm AS build
+FROM golang:1.26-bookworm AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 COPY cmd/ ./cmd/
@@ -21,8 +21,9 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
 # optional outbound HTTPS call to the Anthropic API) but no shell, package
 # manager, or other attack surface — appropriate for a raft node that's
 # reachable directly from the network.
-FROM gcr.io/distroless/static-debian12:latest AS runtime
+FROM gcr.io/distroless/static-debian12:nonroot AS runtime
 COPY --from=build /out/kvnode /out/kvgateway /out/kvctl /usr/local/bin/
+USER 65532:65532
 
 # Every binary is on PATH; docker-compose.yml's per-service "command:"
 # picks which one actually runs, so there is no single ENTRYPOINT baked in.

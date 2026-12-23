@@ -1,6 +1,10 @@
 package raft
 
-import "context"
+import (
+	"context"
+
+	"kvstore/internal/hlc"
+)
 
 type RequestVoteArgs struct {
 	Term         uint64
@@ -22,6 +26,7 @@ type AppendEntriesArgs struct {
 	PrevLogTerm  uint64
 	Entries      []LogEntry
 	LeaderCommit uint64
+	HLC          hlc.Timestamp
 }
 
 type AppendEntriesReply struct {
@@ -30,6 +35,7 @@ type AppendEntriesReply struct {
 	ConflictIndex uint64
 	ConflictTerm  uint64
 	MatchIndex    uint64
+	HLC           hlc.Timestamp
 }
 
 type InstallSnapshotArgs struct {

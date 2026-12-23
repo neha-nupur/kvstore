@@ -20,15 +20,18 @@ func (n *Node) applyLoop() {
 
 func (n *Node) applyCommitted() {
 	for {
+		n.applyMu.Lock()
 		n.mu.Lock()
 		if n.lastApplied >= n.commitIndex {
 			n.mu.Unlock()
+			n.applyMu.Unlock()
 			return
 		}
 		idx := n.lastApplied + 1
 		entry, ok := n.entryAtLocked(idx)
 		if !ok {
 			n.mu.Unlock()
+			n.applyMu.Unlock()
 			return
 		}
 		n.mu.Unlock()
@@ -65,6 +68,7 @@ func (n *Node) applyCommitted() {
 		shouldSnapshot := n.opts.SnapshotThreshold > 0 &&
 			(n.lastApplied-n.snapshotIdx) >= n.opts.SnapshotThreshold
 		n.mu.Unlock()
+		n.applyMu.Unlock()
 
 		if hasPending {
 			if p.term == entry.Term {

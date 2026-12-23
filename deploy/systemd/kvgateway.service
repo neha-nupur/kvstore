@@ -1,0 +1,23 @@
+[Unit]
+Description=KVStore Enterprise Multi-Shard Gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=kvstore
+Group=kvstore
+EnvironmentFile=/etc/kvstore/kvgateway.env
+WorkingDirectory=/var/lib/kvstore/gateway
+ExecStart=/usr/local/bin/kvgateway $KVGATEWAY_ARGS
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=30s
+LimitNOFILE=65536
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/kvstore/gateway
+
+[Install]
+WantedBy=multi-user.target
